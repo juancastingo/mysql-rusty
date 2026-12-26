@@ -4,17 +4,41 @@ use crate::db::{
 };
 use crate::dialect::Dialect;
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, types::ValueRef};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub fn open_sqlite_file(path: &Path) -> Result<Arc<Mutex<Connection>>> {
-    let conn = Connection::open(path)
-        .with_context(|| format!("Failed to open SQLite database: {}", path.display()))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .context("Failed to enable SQLite foreign_keys pragma")?;
-    Ok(Arc::new(Mutex::new(conn)))
+pub fn open_sqlite_file(
+    path: &Path,
+    read_only: bool,
+) -> Result<(Arc<Mutex<Connection>>, Arc<InterruptHandle>)> {
+    let conn = if read_only {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to open SQLite database (read-only): {}",
+                path.display()
+            )
+        })?
+    } else {
+        Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite database: {}", path.display()))?
+    };
+    conn.busy_timeout(Duration::from_secs(5))
+        .context("Failed to set SQLite busy_timeout")?;
+    if read_only {
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .context("Failed to enable SQLite query_only pragma")?;
+    } else {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .context("Failed to enable SQLite foreign_keys pragma")?;
+    }
+    let interrupt = Arc::new(conn.get_interrupt_handle());
+    Ok((Arc::new(Mutex::new(conn)), interrupt))
 }
 
 pub fn list_databases(conn: &Mutex<Connection>) -> Result<Vec<String>> {
@@ -33,54 +57,94 @@ pub fn list_databases(conn: &Mutex<Connection>) -> Result<Vec<String>> {
 
 pub fn introspect_database(conn: &Mutex<Connection>, database: &str) -> Result<DatabaseSchema> {
     let guard = conn.lock().map_err(|_| anyhow!("SQLite mutex poisoned"))?;
-    let mut tbl_stmt = guard.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-    )?;
-    let table_names: Vec<String> = tbl_stmt
-        .query_map([], |row| row.get::<_, String>(0))?
+    let db_name = if database.trim().is_empty() {
+        "main"
+    } else {
+        database.trim()
+    };
+    let q_db = Dialect::Sqlite.quote_ident(db_name);
+
+    let mut tbl_stmt = guard.prepare(&format!(
+        "SELECT name, sql FROM {q_db}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ))?;
+    let table_defs: Vec<(String, Option<String>)> = tbl_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
-    let mut tables = Vec::with_capacity(table_names.len());
-    for tbl_name in table_names {
-        let q_tbl = Dialect::Sqlite.quote_ident(&tbl_name);
+    // Pre-collect single PK columns per table so FK references with NULL `to` column resolve cleanly.
+    let mut table_pk_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut columns_by_table: Vec<(String, Vec<ColumnInfo>)> = Vec::with_capacity(table_defs.len());
+
+    for (tbl_name, tbl_sql) in &table_defs {
+        let q_tbl = Dialect::Sqlite.quote_ident(tbl_name);
+        let ddl_upper = tbl_sql.as_deref().unwrap_or("").to_ascii_uppercase();
+        let has_autoincrement = ddl_upper.contains("AUTOINCREMENT");
 
         let mut columns = Vec::new();
-        let mut col_stmt = guard.prepare(&format!("PRAGMA table_info({q_tbl})"))?;
+        let mut col_stmt = guard.prepare(&format!("PRAGMA {q_db}.table_info({q_tbl})"))?;
         let col_rows = col_stmt.query_map([], |row| {
             let name: String = row.get(1)?;
             let data_type: String = row.get(2)?;
             let notnull: i64 = row.get(3)?;
             let default_value: Option<String> = row.get(4)?;
             let pk: i64 = row.get(5)?;
-            Ok(ColumnInfo {
+            Ok((name, data_type, notnull, default_value, pk))
+        })?;
+        for c in col_rows {
+            let (name, data_type, notnull, default_value, pk) = c?;
+            let effective_type = if data_type.is_empty() {
+                "ANY".to_string()
+            } else {
+                data_type
+            };
+            let is_int_pk = pk == 1 && effective_type.eq_ignore_ascii_case("INTEGER");
+            let extra = if is_int_pk && has_autoincrement {
+                "auto_increment".to_string()
+            } else if is_int_pk {
+                "integer primary key".to_string()
+            } else {
+                String::new()
+            };
+            if pk == 1 {
+                table_pk_map.insert(tbl_name.to_ascii_lowercase(), name.clone());
+            }
+            columns.push(ColumnInfo {
                 name,
-                data_type: if data_type.is_empty() {
-                    "ANY".to_string()
-                } else {
-                    data_type
-                },
+                data_type: effective_type,
                 is_nullable: notnull == 0 && pk == 0,
                 is_primary_key: pk > 0,
                 default_value,
-                extra: String::new(),
-            })
-        })?;
-        for c in col_rows {
-            columns.push(c?);
+                extra,
+            });
         }
+        columns_by_table.push((tbl_name.clone(), columns));
+    }
+
+    let mut tables = Vec::with_capacity(columns_by_table.len());
+    for (tbl_name, columns) in columns_by_table {
+        let q_tbl = Dialect::Sqlite.quote_ident(&tbl_name);
 
         let mut foreign_keys = Vec::new();
-        let mut fk_stmt = guard.prepare(&format!("PRAGMA foreign_key_list({q_tbl})"))?;
+        let mut fk_stmt = guard.prepare(&format!("PRAGMA {q_db}.foreign_key_list({q_tbl})"))?;
         let fk_rows = fk_stmt.query_map([], |row| {
             let id: i64 = row.get(0)?;
             let ref_table: String = row.get(2)?;
             let from_col: String = row.get(3)?;
             let to_col: Option<String> = row.get(4)?;
+            let resolved_to = to_col.unwrap_or_else(|| {
+                table_pk_map
+                    .get(&ref_table.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| "id".to_string())
+            });
             Ok(ForeignKeyInfo {
                 constraint_name: format!("fk_{tbl_name}_{id}"),
                 column_name: from_col,
                 referenced_table: ref_table,
-                referenced_column: to_col.unwrap_or_else(|| "id".to_string()),
+                referenced_column: resolved_to,
             })
         })?;
         for fk in fk_rows {
@@ -88,7 +152,7 @@ pub fn introspect_database(conn: &Mutex<Connection>, database: &str) -> Result<D
         }
 
         let mut indexes = Vec::new();
-        let mut idx_stmt = guard.prepare(&format!("PRAGMA index_list({q_tbl})"))?;
+        let mut idx_stmt = guard.prepare(&format!("PRAGMA {q_db}.index_list({q_tbl})"))?;
         let idx_list: Vec<(String, i64)> = idx_stmt
             .query_map([], |row| {
                 Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
@@ -96,7 +160,7 @@ pub fn introspect_database(conn: &Mutex<Connection>, database: &str) -> Result<D
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for (idx_name, unique) in idx_list {
             let q_idx = Dialect::Sqlite.quote_ident(&idx_name);
-            let mut info_stmt = guard.prepare(&format!("PRAGMA index_info({q_idx})"))?;
+            let mut info_stmt = guard.prepare(&format!("PRAGMA {q_db}.index_info({q_idx})"))?;
             let cols: Vec<String> = info_stmt
                 .query_map([], |row| row.get::<_, Option<String>>(2))?
                 .filter_map(|r| match r {
@@ -115,11 +179,12 @@ pub fn introspect_database(conn: &Mutex<Connection>, database: &str) -> Result<D
             }
         }
 
-        // Read approximate row count from sqlite_stat1 if ANALYZE has been run,
-        // avoiding full-table COUNT(*) scans on every table during introspection.
+        // Read approximate row count from sqlite_stat1 if ANALYZE has been run.
         let approx_rows: u64 = guard
             .query_row(
-                "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 WHERE tbl = ?1 LIMIT 1",
+                &format!(
+                    "SELECT CAST(stat AS INTEGER) FROM {q_db}.sqlite_stat1 WHERE tbl = ?1 LIMIT 1"
+                ),
                 [&tbl_name],
                 |row| row.get::<_, i64>(0),
             )
@@ -137,13 +202,14 @@ pub fn introspect_database(conn: &Mutex<Connection>, database: &str) -> Result<D
         });
     }
 
-    let mut view_stmt =
-        guard.prepare("SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")?;
+    let mut view_stmt = guard.prepare(&format!(
+        "SELECT name, sql FROM {q_db}.sqlite_master WHERE type = 'view' ORDER BY name"
+    ))?;
     let views: Vec<ViewInfo> = view_stmt
         .query_map([], |row| {
             Ok(ViewInfo {
                 name: row.get(0)?,
-                definition: None,
+                definition: row.get(1)?,
                 definer: String::new(),
                 is_updatable: "NO".to_string(),
             })
@@ -151,11 +217,7 @@ pub fn introspect_database(conn: &Mutex<Connection>, database: &str) -> Result<D
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     Ok(DatabaseSchema {
-        name: if database.trim().is_empty() {
-            "main".to_string()
-        } else {
-            database.to_string()
-        },
+        name: db_name.to_string(),
         tables,
         views,
         procedures: Vec::new(),
@@ -179,6 +241,7 @@ pub fn execute_query(
     conn: &Mutex<Connection>,
     database: &str,
     sql: &str,
+    schema: Option<&DatabaseSchema>,
     max_rows: Option<usize>,
 ) -> Result<QueryResult> {
     let start = Instant::now();
@@ -208,7 +271,10 @@ pub fn execute_query(
         }
         let duration_ms = start.elapsed().as_millis().max(1) as u64;
         let row_len = rows_out.len();
+        let (editable_table, primary_key_column) =
+            crate::db::detect_editable_table_and_pk(sql, &columns, schema);
         Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns,
@@ -216,8 +282,8 @@ pub fn execute_query(
             affected_rows: 0,
             last_insert_id: None,
             duration_ms,
-            editable_table: None,
-            primary_key_column: None,
+            editable_table,
+            primary_key_column,
             truncated,
             status_message: format!("{row_len} rows returned in {duration_ms} ms"),
         })
@@ -226,6 +292,7 @@ pub fn execute_query(
         let last_id = guard.last_insert_rowid();
         let duration_ms = start.elapsed().as_millis().max(1) as u64;
         Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: Vec::new(),
@@ -245,26 +312,98 @@ pub fn execute_query(
     }
 }
 
+fn parse_sqlite_typed_value(raw: &str, col_type: Option<&str>) -> rusqlite::types::Value {
+    if raw.eq_ignore_ascii_case("NULL") {
+        return rusqlite::types::Value::Null;
+    }
+    let upper = col_type.unwrap_or("").to_ascii_uppercase();
+    if upper.contains("INT")
+        && let Ok(i) = raw.trim().parse::<i64>()
+    {
+        return rusqlite::types::Value::Integer(i);
+    }
+    if (upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB"))
+        && let Ok(f) = raw.trim().parse::<f64>()
+        && f.is_finite()
+    {
+        return rusqlite::types::Value::Real(f);
+    }
+    rusqlite::types::Value::Text(raw.to_string())
+}
+
 pub fn apply_cell_edits(
     conn: &Mutex<Connection>,
     table: &str,
     edits: &[PendingCellEdit],
 ) -> Result<u64> {
-    let guard = conn.lock().map_err(|_| anyhow!("SQLite mutex poisoned"))?;
-    let q_tbl = Dialect::Sqlite.quote_ident(table);
+    let mut guard = conn.lock().map_err(|_| anyhow!("SQLite mutex poisoned"))?;
+    let q_tbl = Dialect::Sqlite.quote_table_ref(table);
+    let mut col_types = std::collections::HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(&format!("PRAGMA table_info({q_tbl})"))
+        && let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?.to_ascii_lowercase(),
+                row.get::<_, String>(2)?,
+            ))
+        })
+    {
+        for r in rows.flatten() {
+            col_types.insert(r.0, r.1);
+        }
+    }
+
+    let tx = guard.transaction()?;
     let mut total = 0u64;
     for edit in edits {
         let q_col = Dialect::Sqlite.quote_ident(&edit.column_name);
         let q_pk = Dialect::Sqlite.quote_ident(&edit.pk_column);
         let sql = format!("UPDATE {q_tbl} SET {q_col} = ?1 WHERE {q_pk} = ?2");
-        let new_val: Option<&str> = if edit.new_value.eq_ignore_ascii_case("NULL") {
-            None
-        } else {
-            Some(edit.new_value.as_str())
-        };
-        let affected = guard.execute(&sql, rusqlite::params![new_val, edit.pk_value])?;
+        let new_val = parse_sqlite_typed_value(
+            &edit.new_value,
+            col_types
+                .get(&edit.column_name.to_ascii_lowercase())
+                .map(|s| s.as_str()),
+        );
+        let pk_val = parse_sqlite_typed_value(
+            &edit.pk_value,
+            col_types
+                .get(&edit.pk_column.to_ascii_lowercase())
+                .map(|s| s.as_str()),
+        );
+        let affected = tx.execute(&sql, rusqlite::params![new_val, pk_val])?;
         total += affected as u64;
     }
+    tx.commit()?;
+    Ok(total)
+}
+
+pub fn apply_row_deletes(
+    conn: &Mutex<Connection>,
+    table: &str,
+    pk_col: &str,
+    pk_values: &[CellValue],
+) -> Result<u64> {
+    if pk_values.is_empty() {
+        return Ok(0);
+    }
+    let mut guard = conn.lock().map_err(|_| anyhow!("SQLite mutex poisoned"))?;
+    let tx = guard.transaction()?;
+    let q_tbl = Dialect::Sqlite.quote_table_ref(table);
+    let q_pk = Dialect::Sqlite.quote_ident(pk_col);
+    let sql = format!("DELETE FROM {q_tbl} WHERE {q_pk} = ?1");
+    let mut total = 0u64;
+    for pk_val in pk_values {
+        let param = match pk_val {
+            CellValue::Null => return Err(anyhow!("Cannot delete row with NULL primary key")),
+            CellValue::Integer(i) => rusqlite::types::Value::Integer(*i),
+            CellValue::Float(f) => rusqlite::types::Value::Real(*f),
+            CellValue::Text(s) => rusqlite::types::Value::Text(s.clone()),
+            CellValue::Bytes(b) => rusqlite::types::Value::Blob(b.clone()),
+        };
+        let affected = tx.execute(&sql, rusqlite::params![param])?;
+        total += affected as u64;
+    }
+    tx.commit()?;
     Ok(total)
 }
 
@@ -337,12 +476,19 @@ mod tests {
             "main",
             "INSERT INTO orders (id, user_id, payload) VALUES (10, 1, X'DEADBEEF')",
             None,
+            None,
         )
         .unwrap();
         assert_eq!(ins.affected_rows, 1);
 
-        let sel =
-            execute_query(&conn, "main", "SELECT id, name, score FROM users", Some(10)).unwrap();
+        let sel = execute_query(
+            &conn,
+            "main",
+            "SELECT id, name, score FROM users",
+            None,
+            Some(10),
+        )
+        .unwrap();
         assert_eq!(sel.rows.len(), 1);
         assert_eq!(sel.rows[0][0], CellValue::Integer(1));
         assert_eq!(sel.rows[0][1], CellValue::Text("Alice".to_string()));

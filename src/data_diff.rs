@@ -30,6 +30,7 @@ pub struct DataDiffReport {
     pub left_only_count: usize,
     pub right_only_count: usize,
     pub modified_count: usize,
+    pub is_truncated: bool,
 }
 
 fn row_to_strings(row: &[CellValue], num_cols: usize) -> Vec<String> {
@@ -54,13 +55,7 @@ fn format_sql_val_str(s: &str) -> String {
     } else if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok_and(|f| f.is_finite()) {
         s.to_string()
     } else {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('\'', "''")
-            .replace('\0', "\\0")
-            .replace('\r', "\\r")
-            .replace('\n', "\\n");
-        format!("'{escaped}'")
+        crate::dialect::Dialect::MySql.string_literal(s)
     }
 }
 
@@ -75,25 +70,18 @@ pub fn format_cell_value_sql(cell: &CellValue) -> String {
                 "NULL".to_string()
             }
         }
-        CellValue::Text(s) => {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('\'', "''")
-                .replace('\0', "\\0")
-                .replace('\r', "\\r")
-                .replace('\n', "\\n");
-            format!("'{escaped}'")
-        }
-        CellValue::Bytes(bytes) => {
-            let mut hex = String::with_capacity(bytes.len() * 2 + 3);
-            hex.push_str("X'");
-            for b in bytes {
-                use std::fmt::Write;
-                let _ = write!(hex, "{b:02X}");
-            }
-            hex.push('\'');
-            hex
-        }
+        CellValue::Text(s) => crate::dialect::Dialect::MySql.string_literal(s),
+        CellValue::Bytes(bytes) => crate::dialect::Dialect::MySql.bytes_literal(bytes),
+    }
+}
+
+fn cell_key_tag(cell: &CellValue) -> String {
+    match cell {
+        CellValue::Null => "N:".to_string(),
+        CellValue::Integer(i) => format!("I:{i}"),
+        CellValue::Float(f) => format!("F:{:016x}", f.to_bits()),
+        CellValue::Text(s) => format!("T:{}:{}", s.len(), s),
+        CellValue::Bytes(b) => format!("B:{}", CellValue::Bytes(b.clone()).to_full_hex()),
     }
 }
 
@@ -101,20 +89,27 @@ fn build_row_key(
     row: &[CellValue],
     key_indices: &[usize],
     row_idx: usize,
-) -> (String, Vec<CellValue>) {
-    let mut parts = Vec::with_capacity(key_indices.len());
+) -> (String, String, Vec<CellValue>) {
+    let mut map_parts = Vec::with_capacity(key_indices.len());
+    let mut disp_parts = Vec::with_capacity(key_indices.len());
     let mut cells = Vec::with_capacity(key_indices.len());
     for &ki in key_indices {
         let cell = row.get(ki).cloned().unwrap_or(CellValue::Null);
-        parts.push(cell.display_text());
+        map_parts.push(cell_key_tag(&cell));
+        disp_parts.push(cell.display_text());
         cells.push(cell);
     }
-    let joined = if parts.is_empty() || parts.iter().all(|p| p.is_empty()) {
+    let map_key = if map_parts.is_empty() || disp_parts.iter().all(|p| p.is_empty()) {
         format!("__row_{row_idx}")
     } else {
-        parts.join("\u{001F}")
+        map_parts.join("\u{001F}")
     };
-    (joined, cells)
+    let key_display = if disp_parts.is_empty() || disp_parts.iter().all(|p| p.is_empty()) {
+        format!("__row_{row_idx}")
+    } else {
+        disp_parts.join(" | ")
+    };
+    (map_key, key_display, cells)
 }
 
 /// Compares two `QueryResult` datasets keyed by `key_col_idx` (e.g. primary key column).
@@ -155,22 +150,60 @@ pub fn compute_data_diff_with_options(
         key_indices.to_vec()
     };
 
-    type RowEntryMap = BTreeMap<String, (Vec<String>, Vec<CellValue>, Vec<CellValue>)>;
+    let right_col_map: Vec<Option<usize>> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, col_name)| {
+            right
+                .columns
+                .iter()
+                .position(|rc| rc.eq_ignore_ascii_case(col_name))
+                .or(if right.columns.is_empty() {
+                    Some(i)
+                } else {
+                    None
+                })
+        })
+        .collect();
+
+    type RowEntryMap = BTreeMap<String, (String, Vec<String>, Vec<CellValue>, Vec<CellValue>)>;
 
     let mut left_map: RowEntryMap = BTreeMap::new();
     for (idx, row) in left.rows.iter().enumerate() {
-        let (key, k_cells) = build_row_key(row, &effective_keys, idx);
+        let (map_key, key_display, k_cells) = build_row_key(row, &effective_keys, idx);
         let mut cells = row.to_vec();
         cells.resize(num_cols, CellValue::Null);
-        left_map.insert(key, (row_to_strings(row, num_cols), cells, k_cells));
+        left_map.insert(
+            map_key,
+            (
+                key_display,
+                row_to_strings(&cells, num_cols),
+                cells,
+                k_cells,
+            ),
+        );
     }
 
     let mut right_map: RowEntryMap = BTreeMap::new();
     for (idx, row) in right.rows.iter().enumerate() {
-        let (key, k_cells) = build_row_key(row, &effective_keys, idx);
-        let mut cells = row.to_vec();
-        cells.resize(num_cols, CellValue::Null);
-        right_map.insert(key, (row_to_strings(row, num_cols), cells, k_cells));
+        let aligned: Vec<CellValue> = right_col_map
+            .iter()
+            .map(|opt_i| {
+                opt_i
+                    .and_then(|ri| row.get(ri).cloned())
+                    .unwrap_or(CellValue::Null)
+            })
+            .collect();
+        let (map_key, key_display, k_cells) = build_row_key(&aligned, &effective_keys, idx);
+        right_map.insert(
+            map_key,
+            (
+                key_display,
+                row_to_strings(&aligned, num_cols),
+                aligned,
+                k_cells,
+            ),
+        );
     }
 
     let mut all_keys: BTreeSet<String> = BTreeSet::new();
@@ -184,9 +217,8 @@ pub fn compute_data_diff_with_options(
     let mut modified_count = 0;
 
     for key in all_keys {
-        let key_display = key.replace('\u{001F}', " | ");
         match (left_map.remove(&key), right_map.remove(&key)) {
-            (Some((l_row, l_cells, k_cells)), Some((r_row, r_cells, _))) => {
+            (Some((key_display, l_row, l_cells, k_cells)), Some((_, r_row, r_cells, _))) => {
                 let changed_cols: Vec<usize> = (0..num_cols)
                     .filter(|&c| {
                         columns
@@ -221,7 +253,7 @@ pub fn compute_data_diff_with_options(
                     });
                 }
             }
-            (Some((l_row, l_cells, k_cells)), None) => {
+            (Some((key_display, l_row, l_cells, k_cells)), None) => {
                 left_only_count += 1;
                 entries.push(RowDiffEntry {
                     key_display,
@@ -234,7 +266,7 @@ pub fn compute_data_diff_with_options(
                     changed_cols: Vec::new(),
                 });
             }
-            (None, Some((r_row, r_cells, k_cells))) => {
+            (None, Some((key_display, r_row, r_cells, k_cells))) => {
                 right_only_count += 1;
                 entries.push(RowDiffEntry {
                     key_display,
@@ -258,6 +290,7 @@ pub fn compute_data_diff_with_options(
         left_only_count,
         right_only_count,
         modified_count,
+        is_truncated: left.truncated || right.truncated,
     }
 }
 
@@ -320,8 +353,13 @@ pub fn generate_data_diff_sync_sql(
                 }
             }
             RowDiffStatus::OnlyInRight => {
+                if report.is_truncated {
+                    stmts.push("-- WARNING: source or target result was truncated by row limit; verify this DELETE before executing.".to_string());
+                }
                 stmts.push(format!(
-                    "DELETE FROM `{target_table}` WHERE `{pk_col}` = {};",
+                    "DELETE FROM {} WHERE {} = {};",
+                    crate::dialect::Dialect::MySql.quote_ident(target_table),
+                    crate::dialect::Dialect::MySql.quote_ident(&pk_col),
                     format_sql_val_str(&entry.key_display)
                 ));
             }
@@ -358,6 +396,8 @@ pub fn generate_data_diff_upsert_sql_with_keys(
     if report.columns.is_empty() {
         return String::new();
     }
+    let dialect = crate::dialect::Dialect::MySql;
+    let q_target_table = dialect.quote_ident(target_table);
     let effective_keys: Vec<usize> = if key_indices.is_empty() {
         vec![0]
     } else {
@@ -375,13 +415,16 @@ pub fn generate_data_diff_upsert_sql_with_keys(
 
     let cols_sql = active_cols
         .iter()
-        .map(|(_, c)| format!("`{c}`"))
+        .map(|(_, c)| dialect.quote_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
     let update_assignments = active_cols
         .iter()
         .filter(|(idx, _)| !effective_keys.contains(idx))
-        .map(|(_, c)| format!("`{c}` = VALUES(`{c}`)"))
+        .map(|(_, c)| {
+            let qc = dialect.quote_ident(c);
+            format!("{qc} = VALUES({qc})")
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -391,15 +434,16 @@ pub fn generate_data_diff_upsert_sql_with_keys(
             .enumerate()
             .filter_map(|(k_pos, &col_idx)| {
                 let col_name = report.columns.get(col_idx)?;
+                let q_col = dialect.quote_ident(col_name);
                 let val_sql = if let Some(cell) = entry.key_cells.get(k_pos) {
                     format_cell_value_sql(cell)
                 } else {
                     format_sql_val_str(&entry.key_display)
                 };
                 if val_sql == "NULL" {
-                    Some(format!("`{col_name}` IS NULL"))
+                    Some(format!("{q_col} IS NULL"))
                 } else {
-                    Some(format!("`{col_name}` = {val_sql}"))
+                    Some(format!("{q_col} = {val_sql}"))
                 }
             })
             .collect::<Vec<_>>()
@@ -440,11 +484,11 @@ pub fn generate_data_diff_upsert_sql_with_keys(
                 if let Some(vals) = vals_opt {
                     if update_assignments.is_empty() {
                         stmts.push(format!(
-                            "INSERT IGNORE INTO `{target_table}` ({cols_sql}) VALUES ({vals});"
+                            "INSERT IGNORE INTO {q_target_table} ({cols_sql}) VALUES ({vals});"
                         ));
                     } else {
                         stmts.push(format!(
-                            "INSERT INTO `{target_table}` ({cols_sql}) VALUES ({vals}) ON DUPLICATE KEY UPDATE {update_assignments};"
+                            "INSERT INTO {q_target_table} ({cols_sql}) VALUES ({vals}) ON DUPLICATE KEY UPDATE {update_assignments};"
                         ));
                     }
                 }
@@ -461,7 +505,7 @@ pub fn generate_data_diff_upsert_sql_with_keys(
                         } else {
                             format_sql_val_str(entry.left_row.as_ref()?.get(*idx)?)
                         };
-                        Some(format!("`{col_name}` = {val_sql}"))
+                        Some(format!("{} = {val_sql}", dialect.quote_ident(col_name)))
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -469,7 +513,7 @@ pub fn generate_data_diff_upsert_sql_with_keys(
                     let where_clause = build_where(entry);
                     if !where_clause.is_empty() {
                         stmts.push(format!(
-                            "UPDATE `{target_table}` SET {sets} WHERE {where_clause};"
+                            "UPDATE {q_target_table} SET {sets} WHERE {where_clause};"
                         ));
                     }
                 }
@@ -477,8 +521,11 @@ pub fn generate_data_diff_upsert_sql_with_keys(
             RowDiffStatus::OnlyInRight => {
                 let where_clause = build_where(entry);
                 if !where_clause.is_empty() {
+                    if report.is_truncated {
+                        stmts.push("-- WARNING: source or target result was truncated by row limit; verify this DELETE before executing.".to_string());
+                    }
                     stmts.push(format!(
-                        "DELETE FROM `{target_table}` WHERE {where_clause};"
+                        "DELETE FROM {q_target_table} WHERE {where_clause};"
                     ));
                 }
             }
@@ -505,6 +552,7 @@ mod tests {
         };
 
         let left = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: "SELECT id, name FROM users".to_string(),
             database: "dev".to_string(),
             columns: vec!["id".to_string(), "name".to_string()],
@@ -522,6 +570,7 @@ mod tests {
         };
 
         let right = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: "SELECT id, name FROM users".to_string(),
             database: "prod".to_string(),
             columns: vec!["id".to_string(), "name".to_string()],
@@ -608,6 +657,7 @@ mod tests {
 
         let left = sample_result();
         let right = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: left.sql.clone(),
             database: left.database.clone(),
             columns: left.columns.clone(),
@@ -686,6 +736,7 @@ mod tests {
         );
 
         let left = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: String::new(),
             database: "db".into(),
             columns: vec![
@@ -717,6 +768,7 @@ mod tests {
             truncated: false,
         };
         let right = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: String::new(),
             database: "db".into(),
             columns: left.columns.clone(),

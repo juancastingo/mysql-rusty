@@ -257,17 +257,36 @@ pub fn apply_background_ranges(
     if ranges.is_empty() || job.sections.is_empty() {
         return;
     }
+    let text_len = job.text.len();
+    let valid_ranges: Vec<(usize, std::ops::Range<usize>)> = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.start < r.end
+                && r.end <= text_len
+                && job.text.is_char_boundary(r.start)
+                && job.text.is_char_boundary(r.end)
+        })
+        .map(|(i, r)| (i, r.clone()))
+        .collect();
+    if valid_ranges.is_empty() {
+        return;
+    }
+
     let normal_bg = Color32::from_rgba_unmultiplied(245, 158, 11, 90);
     let current_bg = Color32::from_rgba_unmultiplied(249, 115, 22, 180);
 
     let mut new_sections = Vec::with_capacity(job.sections.len());
     for section in job.sections.drain(..) {
-        let s_start: usize = section.byte_range.start.into();
-        let s_end: usize = section.byte_range.end.into();
+        let s_start: usize = usize::from(section.byte_range.start).min(text_len);
+        let s_end: usize = usize::from(section.byte_range.end).min(text_len);
+        if s_start >= s_end {
+            continue;
+        }
 
         let mut split_points: Vec<usize> = Vec::new();
         split_points.push(s_start);
-        for r in ranges {
+        for (_, r) in &valid_ranges {
             if r.start > s_start && r.start < s_end {
                 split_points.push(r.start);
             }
@@ -282,14 +301,17 @@ pub fn apply_background_ranges(
         for win in split_points.windows(2) {
             let sub_start = win[0];
             let sub_end = win[1];
-            if sub_start >= sub_end {
+            if sub_start >= sub_end
+                || !job.text.is_char_boundary(sub_start)
+                || !job.text.is_char_boundary(sub_end)
+            {
                 continue;
             }
             let mut fmt = section.format.clone();
             let mut matched_idx = None;
-            for (idx, r) in ranges.iter().enumerate() {
+            for (idx, r) in &valid_ranges {
                 if sub_start >= r.start && sub_end <= r.end {
-                    matched_idx = Some(idx);
+                    matched_idx = Some(*idx);
                     break;
                 }
             }
@@ -323,19 +345,32 @@ pub fn apply_error_fix_overlay(
     insert_ranges: &[std::ops::Range<usize>],
     font_size: f32,
 ) {
-    if !strike_ranges.is_empty() && !job.sections.is_empty() {
+    let text_len = job.text.len();
+    let valid_strikes: Vec<&std::ops::Range<usize>> = strike_ranges
+        .iter()
+        .filter(|r| {
+            r.start < r.end
+                && r.end <= text_len
+                && job.text.is_char_boundary(r.start)
+                && job.text.is_char_boundary(r.end)
+        })
+        .collect();
+    if !valid_strikes.is_empty() && !job.sections.is_empty() {
         let strike_stroke = egui::Stroke::new(1.5, Color32::from_rgb(248, 113, 113));
         let strike_bg = Color32::from_rgba_unmultiplied(239, 68, 68, 45);
         let strike_color = Color32::from_rgba_unmultiplied(252, 165, 165, 210);
 
         let mut new_sections = Vec::with_capacity(job.sections.len());
         for section in job.sections.drain(..) {
-            let s_start: usize = section.byte_range.start.into();
-            let s_end: usize = section.byte_range.end.into();
+            let s_start: usize = usize::from(section.byte_range.start).min(text_len);
+            let s_end: usize = usize::from(section.byte_range.end).min(text_len);
+            if s_start >= s_end {
+                continue;
+            }
 
             let mut split_points: Vec<usize> = Vec::new();
             split_points.push(s_start);
-            for r in strike_ranges {
+            for r in &valid_strikes {
                 if r.start > s_start && r.start < s_end {
                     split_points.push(r.start);
                 }
@@ -350,11 +385,14 @@ pub fn apply_error_fix_overlay(
             for win in split_points.windows(2) {
                 let sub_start = win[0];
                 let sub_end = win[1];
-                if sub_start >= sub_end {
+                if sub_start >= sub_end
+                    || !job.text.is_char_boundary(sub_start)
+                    || !job.text.is_char_boundary(sub_end)
+                {
                     continue;
                 }
                 let mut fmt = section.format.clone();
-                if strike_ranges
+                if valid_strikes
                     .iter()
                     .any(|r| sub_start >= r.start && sub_end <= r.end)
                 {
@@ -530,8 +568,8 @@ pub fn highlight_sql_with_palette(
     let mut i = 0;
 
     while i < len {
-        // Line comment `-- ...`
-        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+        // Line comment `-- ...` or `# ...`
+        if (i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-') || bytes[i] == b'#' {
             let start = i;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -554,6 +592,33 @@ pub fn highlight_sql_with_palette(
             }
             job.append(&text[start..i], 0.0, comment_fmt.clone());
             continue;
+        }
+
+        // PostgreSQL dollar-quoted string `$tag$...$tag$`
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'$' {
+                let tag = &bytes[i..=j];
+                let start = i;
+                i = j + 1;
+                let mut found_end = false;
+                while i + tag.len() <= len {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        found_end = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found_end {
+                    i = len;
+                }
+                job.append(&text[start..i], 0.0, str_fmt.clone());
+                continue;
+            }
         }
 
         // Single-quoted or double-quoted string
@@ -600,11 +665,17 @@ pub fn highlight_sql_with_palette(
             continue;
         }
 
-        // Word / Identifier / Keyword
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        // Word / Identifier / Keyword (Unicode-aware so e.g. `señor` isn't split into `se` `ñ` `or`)
+        if let Some(ch) = text[i..].chars().next()
+            && (ch.is_alphabetic() || ch == '_')
+        {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            i += ch.len_utf8();
+            while i < len
+                && let Some(c) = text[i..].chars().next()
+                && (c.is_alphanumeric() || c == '_')
+            {
+                i += c.len_utf8();
             }
             let word = &text[start..i];
             let upper = word.to_ascii_uppercase();
@@ -731,6 +802,10 @@ pub fn extract_statement_at_cursor(sql: &str, cursor_char_idx: usize) -> (String
             } else if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
                 in_block_comment = true;
                 i += 1;
+            } else if ch == '$'
+                && let Some(end_idx) = scan_dollar_quote_end(&chars, i)
+            {
+                i = end_idx;
             } else if ch == '\'' {
                 in_single_quote = true;
             } else if ch == '"' {
@@ -806,8 +881,38 @@ pub fn extract_statement_at_cursor(sql: &str, cursor_char_idx: usize) -> (String
     (first.text.clone(), (first.trimmed_start, first.trimmed_end))
 }
 
+/// Scans a PostgreSQL dollar-quoted string starting at `chars[start] == '$'`.
+/// Returns `Some(closing_last_char_idx)` if a valid `$tag$` delimiter starts here (or `n - 1` if unterminated).
+fn scan_dollar_quote_end(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start + 1;
+    while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    if j >= n || chars[j] != '$' {
+        return None;
+    }
+    let tag_len = j - start + 1;
+    let mut k = j + 1;
+    while k + tag_len <= n {
+        let mut matched = true;
+        for m in 0..tag_len {
+            if chars[k + m] != chars[start + m] {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Some(k + tag_len - 1);
+        }
+        k += 1;
+    }
+    Some(n.saturating_sub(1))
+}
+
 /// Extracts uppercase SQL keyword/identifier tokens outside of comments (`--`, `#`, `/*...*/`)
 /// and quoted literals/identifiers (`'...'`, `"..."`, `` `...` ``).
+/// MySQL executable comments (`/*!50000 ... */`) are tokenized internally for safety checks.
 fn extract_sql_words(sql: &str) -> Vec<String> {
     let bytes = sql.as_bytes();
     let n = bytes.len();
@@ -832,13 +937,32 @@ fn extract_sql_words(sql: &str) -> Vec<String> {
             }
             continue;
         }
-        // Block comment: `/* ... */`
+        // Block comment: `/* ... */` (do NOT skip MySQL executable comments `/*!...*/` or `/*M!...*/`)
         if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            if i + 2 < n && bytes[i + 2] == b'!' {
+                i += 3;
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 3 < n && bytes[i + 2] == b'M' && bytes[i + 3] == b'!' {
+                i += 4;
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
             i += 2;
             while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
             i = (i + 2).min(n);
+            continue;
+        }
+        // Closing `*/` left over after entering a MySQL executable comment
+        if b == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
             continue;
         }
         // Quoted strings / identifiers
@@ -871,26 +995,39 @@ fn extract_sql_words(sql: &str) -> Vec<String> {
             if j < n && bytes[j] == b'$' {
                 let tag = &bytes[i..=j];
                 i = j + 1;
+                let mut found_end = false;
                 while i + tag.len() <= n {
                     if &bytes[i..i + tag.len()] == tag {
                         i += tag.len();
+                        found_end = true;
                         break;
                     }
                     i += 1;
                 }
+                if !found_end {
+                    i = n;
+                }
                 continue;
             }
         }
-        // Word token
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+        // Word token (Unicode-aware so multibyte chars never split identifiers into fake keywords)
+        if let Some(ch) = sql[i..].chars().next() {
+            if ch.is_alphabetic() || ch == '_' {
+                let start = i;
+                i += ch.len_utf8();
+                while i < n
+                    && let Some(c) = sql[i..].chars().next()
+                    && (c.is_alphanumeric() || c == '_')
+                {
+                    i += c.len_utf8();
+                }
+                words.push(sql[start..i].to_uppercase());
+                continue;
             }
-            words.push(sql[start..i].to_ascii_uppercase());
-            continue;
+            i += ch.len_utf8();
+        } else {
+            break;
         }
-        i += 1;
     }
 
     words
@@ -945,8 +1082,8 @@ pub fn is_write_query(sql: &str) -> bool {
         return true;
     }
 
-    // `EXPLAIN ANALYZE` actually executes the underlying statement (and can mutate data).
-    if first == "EXPLAIN" && words.get(1).is_some_and(|w| w == "ANALYZE") {
+    // `EXPLAIN ANALYZE` or PostgreSQL `EXPLAIN (ANALYZE, ...)` actually executes the underlying statement.
+    if first == "EXPLAIN" && words.iter().skip(1).any(|w| w == "ANALYZE") {
         return true;
     }
 
@@ -1244,14 +1381,26 @@ pub fn apply_limit_to_sql(sql: &str, new_limit: Option<usize>) -> String {
                     format!("LIMIT {n}")
                 };
                 let before_trimmed = before_limit.trim_end();
-                format!("{before_trimmed} {limit_body};")
+                if after_clause.trim().is_empty() {
+                    if has_semi_after || had_trailing_semicolon {
+                        format!("{before_trimmed} {limit_body};")
+                    } else {
+                        format!("{before_trimmed} {limit_body}")
+                    }
+                } else {
+                    format!("{before_trimmed} {limit_body}{after_clause}")
+                }
             }
             None => {
                 let before_trimmed = before_limit.trim_end();
-                if has_semi_after || had_trailing_semicolon {
-                    format!("{before_trimmed};")
+                if after_clause.trim().is_empty() {
+                    if has_semi_after || had_trailing_semicolon {
+                        format!("{before_trimmed};")
+                    } else {
+                        before_trimmed.to_string()
+                    }
                 } else {
-                    before_trimmed.to_string()
+                    format!("{before_trimmed}{after_clause}")
                 }
             }
         }
@@ -1259,12 +1408,30 @@ pub fn apply_limit_to_sql(sql: &str, new_limit: Option<usize>) -> String {
         match new_limit {
             Some(n) => {
                 let base = trimmed.trim_end_matches(';').trim_end();
-                let last_line = base.rsplit('\n').next().unwrap_or(base);
-                let ends_with_line_comment = last_line.contains("--") || last_line.contains('#');
-                if ends_with_line_comment {
-                    format!("{base}\nLIMIT {n};")
+                // Insert LIMIT before trailing locking clauses like FOR UPDATE / FOR SHARE / LOCK IN SHARE MODE
+                let base_upper = base.to_ascii_uppercase();
+                let lock_pos = ["FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"]
+                    .iter()
+                    .filter_map(|kw| base_upper.rfind(kw).map(|pos| (pos, *kw)))
+                    .filter(|(pos, kw)| {
+                        let after = base_upper[pos + kw.len()..].trim();
+                        after.is_empty()
+                    })
+                    .map(|(pos, _)| pos)
+                    .min();
+                if let Some(pos) = lock_pos {
+                    let head = base[..pos].trim_end();
+                    let tail = base[pos..].trim_start();
+                    format!("{head} LIMIT {n} {tail};")
                 } else {
-                    format!("{base} LIMIT {n};")
+                    let last_line = base.rsplit('\n').next().unwrap_or(base);
+                    let ends_with_line_comment =
+                        last_line.contains("--") || last_line.contains('#');
+                    if ends_with_line_comment {
+                        format!("{base}\nLIMIT {n};")
+                    } else {
+                        format!("{base} LIMIT {n};")
+                    }
                 }
             }
             None => sql.to_string(),
@@ -1273,7 +1440,7 @@ pub fn apply_limit_to_sql(sql: &str, new_limit: Option<usize>) -> String {
 }
 
 /// Splits a multi-statement SQL script into individual trimmed non-empty statements,
-/// respecting string literals, backticks, and comments.
+/// respecting string literals, backticks, PostgreSQL dollar-quotes, and comments.
 pub fn split_sql_statements(sql: &str) -> Vec<String> {
     if sql.trim().is_empty() {
         return Vec::new();
@@ -1339,6 +1506,10 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             } else if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
                 in_block_comment = true;
                 i += 1;
+            } else if ch == '$'
+                && let Some(end_idx) = scan_dollar_quote_end(&chars, i)
+            {
+                i = end_idx;
             } else if ch == '\'' {
                 in_single_quote = true;
             } else if ch == '"' {
@@ -2179,5 +2350,37 @@ mod tests {
         assert_eq!(struck_count, 2);
         assert!(job.text.contains("-- AI Fix (Tab to apply"));
         assert!(job.text.contains("SELECT * FROM users"));
+    }
+
+    #[test]
+    fn test_regression_comments_dollar_quotes_explain_and_for_update_limit() {
+        let pg = "SELECT $tag$a;b$tag$ FROM t; SELECT 2;";
+        assert_eq!(
+            split_sql_statements(pg),
+            vec!["SELECT $tag$a;b$tag$ FROM t;", "SELECT 2;"]
+        );
+
+        let hash_sql = "SELECT 1 # trailing ; comment\n; SELECT 2;";
+        assert_eq!(
+            split_sql_statements(hash_sql),
+            vec!["SELECT 1 # trailing ; comment\n;", "SELECT 2;"]
+        );
+
+        assert!(is_write_query("/*!50001 DELETE FROM users */"));
+        assert!(is_write_query(
+            "EXPLAIN (ANALYZE, BUFFERS) DELETE FROM users"
+        ));
+        assert!(is_write_query("EXPLAIN (ANALYZE) SELECT 1"));
+
+        let locked = apply_limit_to_sql("SELECT * FROM orders WHERE id = 1 FOR UPDATE", Some(10));
+        assert!(locked.to_ascii_uppercase().contains("LIMIT 10 FOR UPDATE"));
+        let shared = apply_limit_to_sql("SELECT * FROM orders FOR SHARE;", Some(25));
+        assert!(shared.to_ascii_uppercase().contains("LIMIT 25 FOR SHARE"));
+        let legacy = apply_limit_to_sql("SELECT * FROM orders LOCK IN SHARE MODE;", Some(5));
+        assert!(
+            legacy
+                .to_ascii_uppercase()
+                .contains("LIMIT 5 LOCK IN SHARE MODE")
+        );
     }
 }

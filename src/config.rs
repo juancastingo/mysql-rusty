@@ -196,13 +196,25 @@ pub enum AiProvider {
 impl AiProvider {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::LocalSchema => "⚡ Local Schema Native (0ms, 100% Offline)",
-            Self::Ollama => "💻 Ollama FIM (Fast Local Code Model)",
-            Self::GitHubCopilot => "✨ GitHub Copilot (Official Account)",
+            Self::LocalSchema => "Local Schema Native (0ms, 100% Offline)",
+            Self::Ollama => "Ollama FIM (Fast Local Code Model)",
+            Self::GitHubCopilot => "GitHub Copilot (Official Account)",
             Self::OpenAiCompatible => "OpenAI / Compatible (Groq, OpenRouter, vLLM)",
             Self::Anthropic => "Anthropic (Claude)",
             Self::Gemini => "Google Gemini API",
             Self::CliCommand => "Local CLI (agy / llm / custom)",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::LocalSchema => "Local AI",
+            Self::Ollama => "Ollama",
+            Self::GitHubCopilot => "Copilot",
+            Self::OpenAiCompatible => "OpenAI",
+            Self::Anthropic => "Claude",
+            Self::Gemini => "Gemini",
+            Self::CliCommand => "CLI AI",
         }
     }
 }
@@ -283,11 +295,11 @@ impl Default for AiConfig {
             copilot_token_expires_at: 0,
             copilot_model: "gpt-4o".to_string(),
             openai_base_url: "https://api.openai.com/v1".to_string(),
-            openai_api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+            openai_api_key: String::new(),
             openai_model: "gpt-4o-mini".to_string(),
-            anthropic_api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+            anthropic_api_key: String::new(),
             anthropic_model: "claude-3-5-haiku-latest".to_string(),
-            gemini_api_key: std::env::var("GEMINI_API_KEY").unwrap_or_default(),
+            gemini_api_key: String::new(),
             gemini_model: "gemini-2.0-flash".to_string(),
             cli_command: "agy".to_string(),
             cli_pass_via_stdin: true,
@@ -613,7 +625,26 @@ impl AppConfig {
             Ok(content) => match serde_json::from_str::<Self>(&content) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    tracing::warn!(error = %err, "Failed to parse config.json, using defaults");
+                    if !content.trim().is_empty() {
+                        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+                        let bak_path =
+                            Self::config_dir().join(format!("config.json.corrupt.{ts}.bak"));
+                        if let Err(bak_err) = fs::rename(&path, &bak_path) {
+                            tracing::error!(
+                                error = %err,
+                                backup_error = %bak_err,
+                                "Failed to parse config.json and could not back it up"
+                            );
+                        } else {
+                            tracing::error!(
+                                error = %err,
+                                backup = %bak_path.display(),
+                                "Failed to parse config.json; backed up corrupt file and using defaults"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(error = %err, "Empty/invalid config.json, using defaults");
+                    }
                     Self::default()
                 }
             },
@@ -647,7 +678,70 @@ impl AppConfig {
         cfg
     }
 
+    /// Writes non-secret config JSON atomically with zero OS keyring IPC calls.
+    pub fn save_preferences(&self) -> Result<()> {
+        let mut config_to_save = self.clone();
+        for conn in &mut config_to_save.connections {
+            conn.password.clear();
+        }
+        for trashed in &mut config_to_save.trashed_connections {
+            trashed.profile.password.clear();
+        }
+        config_to_save.ai.openai_api_key.clear();
+        config_to_save.ai.anthropic_api_key.clear();
+        config_to_save.ai.gemini_api_key.clear();
+        config_to_save.ai.copilot_github_token.clear();
+        config_to_save.ai.copilot_session_token.clear();
+        config_to_save.ai.copilot_token_expires_at = 0;
+
+        Self::write_config_atomic(&config_to_save)
+    }
+
+    /// Default save path for non-secret updates (avoids blocking UI thread on keyring IPC).
     pub fn save(&self) -> Result<()> {
+        self.save_preferences()
+    }
+
+    /// Persists secrets into the OS keyring and writes non-secret config JSON atomically.
+    /// Never writes plaintext secrets to `config.json`.
+    pub fn save_with_secrets(&self) -> Result<()> {
+        let mut secret_errors = Vec::new();
+
+        for conn in &self.connections {
+            let key = format!("conn_pwd_{}", conn.id);
+            if let Err(err) = set_secret(&key, &conn.password) {
+                secret_errors.push(format!("{key}: {err}"));
+            }
+        }
+
+        for (key, val) in [
+            ("openai_api_key", self.ai.openai_api_key.as_str()),
+            ("anthropic_api_key", self.ai.anthropic_api_key.as_str()),
+            ("gemini_api_key", self.ai.gemini_api_key.as_str()),
+            (
+                "copilot_github_token",
+                self.ai.copilot_github_token.as_str(),
+            ),
+        ] {
+            if let Err(err) = set_secret(key, val) {
+                secret_errors.push(format!("{key}: {err}"));
+            }
+        }
+
+        self.save_preferences()?;
+
+        if !secret_errors.is_empty() {
+            let joined = secret_errors.join("; ");
+            tracing::warn!("One or more secrets could not be saved to OS keyring: {joined}");
+            return Err(anyhow::anyhow!(
+                "Could not store secret(s) in OS keyring: {joined}"
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn write_config_atomic(config_to_save: &Self) -> Result<()> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -658,53 +752,8 @@ impl AppConfig {
             }
         }
 
-        let mut config_to_save = self.clone();
-
-        // Store secrets in OS Keyring
-        for conn in &self.connections {
-            let key = format!("conn_pwd_{}", conn.id);
-            let _ = set_secret(&key, &conn.password);
-            if get_secret(&key).as_deref() == Some(&conn.password) {
-                // Keyring confirmed storage: clean password from disk config
-                if let Some(c) = config_to_save
-                    .connections
-                    .iter_mut()
-                    .find(|c| c.id == conn.id)
-                {
-                    c.password.clear();
-                }
-            }
-        }
-
-        // Never persist plaintext passwords for trashed connections
-        for trashed in &mut config_to_save.trashed_connections {
-            trashed.profile.password.clear();
-        }
-
-        let _ = set_secret("openai_api_key", &self.ai.openai_api_key);
-        if get_secret("openai_api_key").as_deref() == Some(&self.ai.openai_api_key) {
-            config_to_save.ai.openai_api_key.clear();
-        }
-
-        let _ = set_secret("anthropic_api_key", &self.ai.anthropic_api_key);
-        if get_secret("anthropic_api_key").as_deref() == Some(&self.ai.anthropic_api_key) {
-            config_to_save.ai.anthropic_api_key.clear();
-        }
-
-        let _ = set_secret("gemini_api_key", &self.ai.gemini_api_key);
-        if get_secret("gemini_api_key").as_deref() == Some(&self.ai.gemini_api_key) {
-            config_to_save.ai.gemini_api_key.clear();
-        }
-
-        let _ = set_secret("copilot_github_token", &self.ai.copilot_github_token);
-        if get_secret("copilot_github_token").as_deref() == Some(&self.ai.copilot_github_token) {
-            config_to_save.ai.copilot_github_token.clear();
-        }
-        // Ephemeral Copilot session tokens should never be written to disk
-        config_to_save.ai.copilot_session_token.clear();
-        config_to_save.ai.copilot_token_expires_at = 0;
-
-        let json = serde_json::to_string_pretty(&config_to_save)?;
+        let tmp_path = path.with_extension("json.tmp");
+        let json = serde_json::to_string_pretty(config_to_save)?;
         #[cfg(unix)]
         {
             use std::io::Write;
@@ -714,14 +763,23 @@ impl AppConfig {
                 .write(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(&path)?;
+                .open(&tmp_path)?;
             f.write_all(json.as_bytes())?;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            f.sync_all()?;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
         }
         #[cfg(not(unix))]
         {
-            fs::write(&path, json)?;
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
         }
+        fs::rename(&tmp_path, &path)?;
         Ok(())
     }
 }
@@ -729,19 +787,18 @@ impl AppConfig {
 pub const KEYRING_SERVICE: &str = "mysql-rusty";
 
 pub fn set_secret(key: &str, secret: &str) -> Result<()> {
-    match keyring::Entry::new(KEYRING_SERVICE, key) {
-        Ok(entry) => {
-            if secret.is_empty() {
-                if let Err(err) = entry.delete_credential() {
-                    tracing::debug!(key, error = %err, "Keyring delete_credential failed");
-                }
-            } else if let Err(err) = entry.set_password(secret) {
-                tracing::warn!(key, error = %err, "Keyring set_password failed");
+    let entry = keyring::Entry::new(KEYRING_SERVICE, key)?;
+    if secret.is_empty() {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(err) => {
+                tracing::debug!(key, error = %err, "Keyring delete_credential failed");
+                return Err(err.into());
             }
         }
-        Err(err) => {
-            tracing::warn!(key, error = %err, "Keyring Entry::new failed");
-        }
+    } else if let Err(err) = entry.set_password(secret) {
+        tracing::warn!(key, error = %err, "Keyring set_password failed");
+        return Err(err.into());
     }
     Ok(())
 }
@@ -762,20 +819,23 @@ pub fn get_secret(key: &str) -> Option<String> {
     None
 }
 
-#[allow(dead_code)]
 pub fn delete_secret(key: &str) -> Result<()> {
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key) {
-        let _ = entry.delete_credential();
+    let entry = keyring::Entry::new(KEYRING_SERVICE, key)?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => {
+            tracing::warn!(key, error = %err, "Keyring delete_credential failed");
+            Err(err.into())
+        }
     }
-    Ok(())
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn extract_workbench_tag_value(block: &str, key: &str) -> Option<String> {
@@ -1035,5 +1095,15 @@ mod tests {
         assert_eq!(parsed[1].ssh.ssh_user, "ec2-user");
         assert_eq!(parsed[1].ssh.ssh_key_path, "/home/user/.ssh/id_rsa");
         assert_eq!(parsed[1].environment, Environment::Production);
+    }
+
+    #[test]
+    fn test_unescape_xml_entities() {
+        use crate::config::unescape_xml;
+        assert_eq!(
+            unescape_xml("a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;"),
+            "a & b <c> \"d\" 'e'"
+        );
+        assert_eq!(unescape_xml("&amp;lt;"), "&lt;");
     }
 }

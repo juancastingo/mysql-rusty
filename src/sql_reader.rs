@@ -1,3 +1,4 @@
+use crate::dialect::Dialect;
 use std::io::BufRead;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,33 +10,70 @@ enum QuoteKind {
 
 pub struct SqlStatementReader<R: BufRead> {
     reader: R,
+    dialect: Dialect,
     delimiter: String,
     bytes_read: u64,
+    first_line: bool,
     eof: bool,
     buf: String,
     pending_line: String,
     in_quote: Option<QuoteKind>,
-    in_block_comment: bool,
+    in_dollar_tag: Option<String>,
+    block_comment_depth: usize,
     in_conditional_comment: bool,
 }
 
 impl<R: BufRead> SqlStatementReader<R> {
+    #[cfg(test)]
     pub fn new(reader: R) -> Self {
+        Self::with_dialect(reader, Dialect::MySql)
+    }
+
+    pub fn with_dialect(reader: R, dialect: Dialect) -> Self {
         Self {
             reader,
+            dialect,
             delimiter: ";".to_string(),
             bytes_read: 0,
+            first_line: true,
             eof: false,
             buf: String::new(),
             pending_line: String::new(),
             in_quote: None,
-            in_block_comment: false,
+            in_dollar_tag: None,
+            block_comment_depth: 0,
             in_conditional_comment: false,
         }
     }
 
     pub fn bytes_read(&self) -> u64 {
         self.bytes_read
+    }
+
+    fn push_comment_space(&mut self) {
+        if !self.buf.is_empty() && !self.buf.ends_with(|c: char| c.is_whitespace()) {
+            self.buf.push(' ');
+        }
+    }
+
+    fn try_parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) != Some(&b'$') {
+            return None;
+        }
+        let mut j = start + 1;
+        if j < bytes.len() && bytes[j] == b'$' {
+            return Some(j + 1);
+        }
+        if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+            j += 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'$' {
+                return Some(j + 1);
+            }
+        }
+        None
     }
 
     fn try_parse_delimiter_line(line: &str) -> Option<String> {
@@ -82,14 +120,25 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                     }
                     Ok(n) => {
                         self.bytes_read += n as u64;
-                        next_line
+                        if self.first_line {
+                            self.first_line = false;
+                            if let Some(stripped) = next_line.strip_prefix('\u{FEFF}') {
+                                stripped.to_string()
+                            } else {
+                                next_line
+                            }
+                        } else {
+                            next_line
+                        }
                     }
                     Err(e) => return Some(Err(e)),
                 }
             };
 
-            if self.in_quote.is_none()
-                && !self.in_block_comment
+            if self.dialect == Dialect::MySql
+                && self.in_quote.is_none()
+                && self.in_dollar_tag.is_none()
+                && self.block_comment_depth == 0
                 && self.buf.trim().is_empty()
                 && let Some(new_delim) = Self::try_parse_delimiter_line(&line)
             {
@@ -100,16 +149,36 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
 
             let bytes = line.as_bytes();
             let mut i = 0;
-            let delim_bytes = self.delimiter.as_bytes();
+            let backslash_escapes = self.dialect == Dialect::MySql;
 
             while i < bytes.len() {
+                if let Some(tag) = self.in_dollar_tag.clone() {
+                    let tag_bytes = tag.as_bytes();
+                    if i + tag_bytes.len() <= bytes.len()
+                        && &bytes[i..i + tag_bytes.len()] == tag_bytes
+                    {
+                        self.buf.push_str(&tag);
+                        self.in_dollar_tag = None;
+                        i += tag_bytes.len();
+                        continue;
+                    }
+                    let ch = line[i..].chars().next().unwrap();
+                    self.buf.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+
                 if let Some(q) = self.in_quote {
                     let q_byte = match q {
                         QuoteKind::Single => b'\'',
                         QuoteKind::Double => b'"',
                         QuoteKind::Backtick => b'`',
                     };
-                    if bytes[i] == b'\\' && q != QuoteKind::Backtick && i + 1 < bytes.len() {
+                    if backslash_escapes
+                        && bytes[i] == b'\\'
+                        && q != QuoteKind::Backtick
+                        && i + 1 < bytes.len()
+                    {
                         let c1 = bytes[i] as char;
                         let ch = line[i + 1..].chars().next().unwrap();
                         self.buf.push(c1);
@@ -132,13 +201,27 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                     continue;
                 }
 
-                if self.in_block_comment {
+                if self.block_comment_depth > 0 {
+                    if self.dialect == Dialect::Postgres
+                        && !self.in_conditional_comment
+                        && bytes[i] == b'/'
+                        && i + 1 < bytes.len()
+                        && bytes[i + 1] == b'*'
+                    {
+                        self.block_comment_depth += 1;
+                        i += 2;
+                        continue;
+                    }
                     if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        if self.in_conditional_comment {
-                            self.buf.push_str("*/");
-                            self.in_conditional_comment = false;
+                        self.block_comment_depth -= 1;
+                        if self.block_comment_depth == 0 {
+                            if self.in_conditional_comment {
+                                self.buf.push_str("*/");
+                                self.in_conditional_comment = false;
+                            } else {
+                                self.push_comment_space();
+                            }
                         }
-                        self.in_block_comment = false;
                         i += 2;
                         continue;
                     }
@@ -150,8 +233,9 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                     continue;
                 }
 
-                // Line comments: -- (followed by whitespace or EOL) or #
-                if bytes[i] == b'#' {
+                // Line comments: -- (followed by whitespace or EOL), or # (MySQL only)
+                if self.dialect == Dialect::MySql && bytes[i] == b'#' {
+                    self.push_comment_space();
                     break;
                 }
                 if bytes[i] == b'-'
@@ -159,21 +243,34 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                     && bytes[i + 1] == b'-'
                     && (i + 2 >= bytes.len() || bytes[i + 2].is_ascii_whitespace())
                 {
+                    self.push_comment_space();
                     break;
                 }
 
                 // Block comment start (keep MySQL conditional comments /*! ... */)
                 if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    if i + 2 < bytes.len() && bytes[i + 2] == b'!' {
-                        self.in_block_comment = true;
+                    if self.dialect == Dialect::MySql && i + 2 < bytes.len() && bytes[i + 2] == b'!'
+                    {
+                        self.block_comment_depth = 1;
                         self.in_conditional_comment = true;
                         self.buf.push_str("/*!");
                         i += 3;
                     } else {
-                        self.in_block_comment = true;
+                        self.block_comment_depth = 1;
                         self.in_conditional_comment = false;
                         i += 2;
                     }
+                    continue;
+                }
+
+                // PostgreSQL dollar-quoted string ($tag$...$tag$ or $$...$$)
+                if self.dialect == Dialect::Postgres
+                    && let Some(end) = Self::try_parse_dollar_tag(bytes, i)
+                {
+                    let tag = line[i..end].to_string();
+                    self.buf.push_str(&tag);
+                    self.in_dollar_tag = Some(tag);
+                    i = end;
                     continue;
                 }
 
@@ -191,7 +288,7 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                         i += 1;
                         continue;
                     }
-                    b'`' => {
+                    b'`' if self.dialect == Dialect::MySql => {
                         self.in_quote = Some(QuoteKind::Backtick);
                         self.buf.push('`');
                         i += 1;
@@ -201,13 +298,15 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                 }
 
                 // Delimiter match
+                let delim_bytes = self.delimiter.as_bytes();
                 if !delim_bytes.is_empty()
                     && i + delim_bytes.len() <= bytes.len()
                     && &bytes[i..i + delim_bytes.len()] == delim_bytes
                 {
+                    let delim_len = delim_bytes.len();
                     let stmt = self.buf.trim().to_string();
                     self.buf.clear();
-                    i += delim_bytes.len();
+                    i += delim_len;
                     if !stmt.is_empty() {
                         if i < bytes.len() {
                             self.pending_line = line[i..].to_string();
@@ -220,10 +319,6 @@ impl<R: BufRead> Iterator for SqlStatementReader<R> {
                 let ch = line[i..].chars().next().unwrap();
                 self.buf.push(ch);
                 i += ch.len_utf8();
-            }
-
-            if !self.buf.is_empty() && !self.buf.ends_with('\n') && self.in_quote.is_some() {
-                // Newlines inside quotes are already in `line` because `read_line` includes `\n`.
             }
         }
     }
@@ -351,5 +446,39 @@ SELECT 3;";
     fn test_case_insensitive_delimiter() {
         let sql = "delimiter //\nSELECT 'a;b'//\ndelimiter ;\nSELECT 2;";
         assert_eq!(collect_stmts(sql), vec!["SELECT 'a;b'", "SELECT 2"]);
+    }
+
+    #[test]
+    fn test_regression_bom_pg_dollar_nested_comments_and_dialect_hash() {
+        let bom_sql = "\u{FEFF}SELECT 1; SELECT 2;";
+        assert_eq!(collect_stmts(bom_sql), vec!["SELECT 1", "SELECT 2"]);
+
+        // Token separation when block comment appears between identifiers
+        let fused = collect_stmts("SELECT/*comment*/1;");
+        assert_eq!(fused.len(), 1);
+        assert!(fused[0].contains("SELECT 1"));
+
+        // MySQL treats # as line comment; Postgres treats # as operator
+        let hash_sql = "SELECT 1 # ; not end\n; SELECT 2;";
+        let mysql_stmts: Vec<String> =
+            SqlStatementReader::with_dialect(Cursor::new(hash_sql.as_bytes()), Dialect::MySql)
+                .map(Result::unwrap)
+                .collect();
+        assert_eq!(mysql_stmts.len(), 2);
+
+        let pg_dollar = "CREATE FUNCTION f() RETURNS void AS $fn$ BEGIN PERFORM 1; PERFORM 2; END; $fn$ LANGUAGE plpgsql; SELECT 3;";
+        let pg_stmts: Vec<String> =
+            SqlStatementReader::with_dialect(Cursor::new(pg_dollar.as_bytes()), Dialect::Postgres)
+                .map(Result::unwrap)
+                .collect();
+        assert_eq!(pg_stmts.len(), 2);
+        assert!(pg_stmts[0].contains("PERFORM 1; PERFORM 2;"));
+
+        let pg_nested = "/* outer /* inner ; */ still comment ; */ SELECT 42;";
+        let pg_nested_stmts: Vec<String> =
+            SqlStatementReader::with_dialect(Cursor::new(pg_nested.as_bytes()), Dialect::Postgres)
+                .map(Result::unwrap)
+                .collect();
+        assert_eq!(pg_nested_stmts, vec!["SELECT 42"]);
     }
 }

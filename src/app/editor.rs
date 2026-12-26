@@ -64,22 +64,28 @@ impl MysqlRustyApp {
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             if is_renaming {
+                                                let rename_id = ui.make_persistent_id(("rename_tab", &self.tabs[idx].id));
+                                                let had_focus_before = ui.memory(|m| m.has_focus(rename_id));
                                                 let edit_resp = ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.rename_tab_buffer,
                                                     )
+                                                    .id(rename_id)
                                                     .desired_width(110.0),
                                                 );
-                                                if edit_resp.lost_focus()
-                                                    || ui.input(|i| i.key_pressed(Key::Enter))
-                                                {
+                                                if !had_focus_before && !edit_resp.lost_focus() {
+                                                    edit_resp.request_focus();
+                                                }
+                                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                                let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                                                if esc_pressed {
+                                                    self.renaming_tab_idx = None;
+                                                    self.rename_tab_buffer.clear();
+                                                } else if enter_pressed || edit_resp.lost_focus() {
                                                     tab_to_rename = Some((
                                                         idx,
                                                         self.rename_tab_buffer.clone(),
                                                     ));
-                                                }
-                                                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                                    self.renaming_tab_idx = None;
                                                 }
                                             } else {
                                                 if is_running_tab {
@@ -204,9 +210,9 @@ impl MysqlRustyApp {
                                 )
                                 .clicked()
                             {
-                                let n = self.tabs.len() + 1;
+                                let title = self.next_query_tab_title_prefix("Query");
                                 self.tabs.push(QueryTab::new(
-                                    format!("Query {n}"),
+                                    title,
                                     "SELECT * FROM users LIMIT 50;",
                                 ));
                                 self.active_tab_idx = self.tabs.len() - 1;
@@ -219,20 +225,53 @@ impl MysqlRustyApp {
                     self.renaming_tab_idx = None;
                 }
                 if let Some(idx) = close_idx {
-                    self.tabs.remove(idx);
-                    if self.active_tab_idx >= self.tabs.len() {
+                    let mut removed = self.tabs.remove(idx);
+                    if let Some(handle) = removed.task_abort_handle.take() {
+                        handle.abort();
+                    }
+                    if idx < self.active_tab_idx {
+                        self.active_tab_idx = self.active_tab_idx.saturating_sub(1);
+                    } else if self.active_tab_idx >= self.tabs.len() {
                         self.active_tab_idx = self.tabs.len().saturating_sub(1);
+                    }
+                    if let Some(ren_idx) = self.renaming_tab_idx {
+                        if ren_idx == idx {
+                            self.renaming_tab_idx = None;
+                            self.rename_tab_buffer.clear();
+                        } else if idx < ren_idx {
+                            self.renaming_tab_idx = Some(ren_idx - 1);
+                        }
                     }
                 }
             });
             ui.separator();
+
+            if self
+                .tabs
+                .get(self.active_tab_idx)
+                .is_some_and(|t| t.undocked)
+            {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label(
+                        RichText::new("This query tab is open in a detached window.")
+                            .color(pal.muted_text),
+                    );
+                    ui.add_space(8.0);
+                    if ui.add(pal.primary_button("Redock Tab")).clicked()
+                        && let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
+                    {
+                        tab.undocked = false;
+                    }
+                });
+                return;
+            }
 
             // SQL Editor Section
             let schema = self.schemas.get(&self.active_database).cloned();
             let enable_ghost = self.config.ai.enable_inline_autocomplete;
             let mut request_fix_with_ai: Option<String> = None;
             let mut editor_run_query = false;
-            let mut editor_run_stmt = false;
             let in_tx = self.in_transaction;
             let uncommitted_muts = self.uncommitted_mutations;
             let vim_mode_enabled = self.config.ui.vim_mode;
@@ -243,21 +282,52 @@ impl MysqlRustyApp {
             let initial_show_line_numbers = self.config.ui.show_line_numbers;
             let mut show_line_numbers = initial_show_line_numbers;
             let mut copied_sql_banner = false;
-            ui.input_mut(|i| {
-                if keymap.consume(i, crate::shortcuts::Action::ZoomIn)
-                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
-                {
-                    editor_font_size = (editor_font_size + 1.0).clamp(10.0, 28.0);
-                } else if keymap.consume(i, crate::shortcuts::Action::ZoomOut) {
-                    editor_font_size = (editor_font_size - 1.0).clamp(10.0, 28.0);
-                } else if keymap.consume(i, crate::shortcuts::Action::ZoomReset) {
-                    editor_font_size = 14.0;
-                }
-            });
+            let is_modal_open = self.is_any_modal_open();
+            let is_rebinding = self.rebinding_action.is_some();
+            if !is_modal_open && !is_rebinding {
+                ui.input_mut(|i| {
+                    if keymap.consume(i, crate::shortcuts::Action::ZoomIn)
+                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+                    {
+                        editor_font_size = (editor_font_size + 1.0).clamp(10.0, 28.0);
+                    } else if keymap.consume(i, crate::shortcuts::Action::ZoomOut) {
+                        editor_font_size = (editor_font_size - 1.0).clamp(10.0, 28.0);
+                    } else if keymap.consume(i, crate::shortcuts::Action::ZoomReset) {
+                        editor_font_size = 14.0;
+                    }
+                });
+            }
             let mut trigger_tx_action: Option<u8> = None;
             let mut editor_anchor_rect: Option<egui::Rect> = None;
+            let active_ws_id = self.active_workspace_id();
+            let editor_height = self.editor_height;
 
             if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                let editor_id = ui.make_persistent_id(("sql_editor", &tab.id));
+                let apply_limit_to_tab = |tab: &mut QueryTab,
+                                          ctx: &egui::Context,
+                                          preset_val: Option<usize>| {
+                    if let Some(state) = egui::TextEdit::load_state(ctx, editor_id)
+                        && let Some(range) = state.cursor.char_range()
+                    {
+                        let sorted = range.as_sorted_char_range();
+                        let s_c: usize = sorted.start.into();
+                        let e_c: usize = sorted.end.into();
+                        if s_c < e_c {
+                            let s_b = crate::syntax::char_idx_to_byte_idx(&tab.sql, s_c);
+                            let e_b = crate::syntax::char_idx_to_byte_idx(&tab.sql, e_c);
+                            let sel_slice = tab.sql[s_b..e_b].to_string();
+                            let updated_sel = apply_limit_to_sql(&sel_slice, preset_val);
+                            tab.sql.replace_range(s_b..e_b, &updated_sel);
+                            tab.selected_sql = Some(updated_sel);
+                            tab.mark_sql_mutated();
+                            return;
+                        }
+                    }
+                    tab.sql = apply_limit_to_sql(&tab.sql, preset_val);
+                    tab.mark_sql_mutated();
+                };
+
                 // Quick LIMIT Presets Bar
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -314,18 +384,11 @@ impl MysqlRustyApp {
                             })
                             .clicked()
                         {
-                            if let Some(sel) = tab.selected_sql.clone() {
-                                let updated_sel = apply_limit_to_sql(&sel, preset_val);
-                                tab.sql = tab.sql.replace(&sel, &updated_sel);
-                                tab.selected_sql = Some(updated_sel);
-                            } else {
-                                tab.sql = apply_limit_to_sql(&tab.sql, preset_val);
-                            }
-                            tab.is_dirty = true;
+                            apply_limit_to_tab(tab, ui.ctx(), preset_val);
                         }
                     }
 
-                    egui::ComboBox::from_id_salt("limit_more_presets_combo")
+                    egui::ComboBox::from_id_salt(("limit_more_presets_combo", &tab.id))
                         .selected_text(if let Some(lim) = current_limit {
                             format!("{lim} rows")
                         } else {
@@ -336,26 +399,12 @@ impl MysqlRustyApp {
                             for val in [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000] {
                                 let is_sel = current_limit == Some(val);
                                 if ui.selectable_label(is_sel, format!("LIMIT {val}")).clicked() {
-                                    if let Some(sel) = tab.selected_sql.clone() {
-                                        let updated_sel = apply_limit_to_sql(&sel, Some(val));
-                                        tab.sql = tab.sql.replace(&sel, &updated_sel);
-                                        tab.selected_sql = Some(updated_sel);
-                                    } else {
-                                        tab.sql = apply_limit_to_sql(&tab.sql, Some(val));
-                                    }
-                                    tab.is_dirty = true;
+                                    apply_limit_to_tab(tab, ui.ctx(), Some(val));
                                 }
                             }
                             ui.separator();
                             if ui.selectable_label(current_limit.is_none(), "No Limit (All)").clicked() {
-                                if let Some(sel) = tab.selected_sql.clone() {
-                                    let updated_sel = apply_limit_to_sql(&sel, None);
-                                    tab.sql = tab.sql.replace(&sel, &updated_sel);
-                                    tab.selected_sql = Some(updated_sel);
-                                } else {
-                                    tab.sql = apply_limit_to_sql(&tab.sql, None);
-                                }
-                                tab.is_dirty = true;
+                                apply_limit_to_tab(tab, ui.ctx(), None);
                             }
                         });
 
@@ -450,9 +499,10 @@ impl MysqlRustyApp {
                     ui.add_space(2.0);
                 }
 
-                let editor_id = ui.make_persistent_id(("sql_editor", &tab.id));
                 let mut move_cursor_to_char: Option<usize> = None;
                 let mut keep_editor_focus = false;
+                let editor_has_focus = ui.memory(|m| m.has_focus(editor_id));
+                let shortcuts_active = !is_modal_open && !is_rebinding;
 
                 // Accept or dismiss suggestions via keyboard: Esc, Alt+Up/Down, Tab, Alt+1..8
                 let mut selected_suggestion: Option<CompletionItem> = None;
@@ -460,106 +510,141 @@ impl MysqlRustyApp {
                     tab.ghost_completion.is_some() || !tab.local_suggestions.is_empty();
                 let has_error_fix = tab.ai_error_fix.is_some();
 
-                if (has_suggestions_or_ghost || has_error_fix)
-                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                if shortcuts_active
+                    && editor_has_focus
+                    && !tab.find_open
+                    && !tab.nl2sql_open
                 {
-                    tab.ghost_completion = None;
-                    tab.local_suggestions.clear();
-                    tab.selected_suggestion_idx = 0;
-                    tab.ai_error_fix = None;
-                    keep_editor_focus = true;
-                } else if !tab.local_suggestions.is_empty()
-                    && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown))
-                {
-                    tab.selected_suggestion_idx =
-                        (tab.selected_suggestion_idx + 1) % tab.local_suggestions.len();
-                    keep_editor_focus = true;
-                } else if !tab.local_suggestions.is_empty()
-                    && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
-                {
-                    tab.selected_suggestion_idx = tab
-                        .selected_suggestion_idx
-                        .checked_sub(1)
-                        .unwrap_or(tab.local_suggestions.len() - 1);
-                    keep_editor_focus = true;
-                } else {
-                    let last_word = {
-                        let (prefix_before_cursor, _) = split_sql_at_cursor(&tab.sql, tab.cursor_index);
-                        prefix_before_cursor
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string()
-                    };
-                    let has_any_tab_completion = tab.ai_error_fix.is_some()
-                        || expand_sql_macro_with_cursor(&last_word).is_some()
-                        || tab.ghost_completion.is_some()
-                        || !tab.local_suggestions.is_empty();
-
-                    if has_any_tab_completion
-                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+                    if (has_suggestions_or_ghost || has_error_fix)
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
                     {
-                        if let Some(new_cursor) = super::ai_panel::apply_ai_error_fix(tab) {
-                            move_cursor_to_char = Some(new_cursor);
-                            keep_editor_focus = true;
-                        } else if let Some((expanded, cursor_offset)) =
-                            expand_sql_macro_with_cursor(&last_word)
-                        {
-                            let new_cursor = replace_at_cursor(
-                                &mut tab.sql,
-                                tab.cursor_index,
-                                last_word.len(),
-                                expanded,
-                            );
-                            let base_chars = new_cursor.saturating_sub(expanded.chars().count());
-                            tab.is_dirty = true;
-                            move_cursor_to_char = Some(base_chars + cursor_offset);
-                            keep_editor_focus = true;
-                        } else if let Some(ghost) = tab.ghost_completion.take() {
-                            let new_cursor =
-                                replace_at_cursor(&mut tab.sql, tab.cursor_index, 0, &ghost);
-                            tab.is_dirty = true;
-                            move_cursor_to_char = Some(new_cursor);
-                            keep_editor_focus = true;
-                        } else if !tab.local_suggestions.is_empty() {
-                            let idx = tab
-                                .selected_suggestion_idx
-                                .min(tab.local_suggestions.len() - 1);
-                            selected_suggestion = Some(tab.local_suggestions[idx].clone());
-                        }
+                        tab.ghost_completion = None;
+                        tab.local_suggestions.clear();
+                        tab.selected_suggestion_idx = 0;
+                        tab.ai_error_fix = None;
+                        keep_editor_focus = true;
+                    } else if !tab.local_suggestions.is_empty()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown))
+                    {
+                        tab.selected_suggestion_idx =
+                            (tab.selected_suggestion_idx + 1) % tab.local_suggestions.len();
+                        tab.ghost_completion = None;
+                        keep_editor_focus = true;
+                    } else if !tab.local_suggestions.is_empty()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
+                    {
+                        tab.selected_suggestion_idx = tab
+                            .selected_suggestion_idx
+                            .checked_sub(1)
+                            .unwrap_or(tab.local_suggestions.len() - 1);
+                        tab.ghost_completion = None;
+                        keep_editor_focus = true;
                     } else {
-                        for (idx, item) in tab.local_suggestions.iter().enumerate().take(8) {
-                            let num_key = match idx {
-                                0 => Key::Num1,
-                                1 => Key::Num2,
-                                2 => Key::Num3,
-                                3 => Key::Num4,
-                                4 => Key::Num5,
-                                5 => Key::Num6,
-                                6 => Key::Num7,
-                                7 => Key::Num8,
-                                _ => break,
-                            };
-                            if ui.input_mut(|i| i.consume_key(Modifiers::ALT, num_key)) {
-                                selected_suggestion = Some(item.clone());
-                                break;
+                        let (prefix_before_cursor, _) =
+                            split_sql_at_cursor(&tab.sql, tab.cursor_index);
+                        let cursor_at_end = tab.cursor_index >= tab.sql.chars().count();
+                        let last_word = if prefix_before_cursor.ends_with(char::is_whitespace) {
+                            String::new()
+                        } else {
+                            prefix_before_cursor
+                                .split_whitespace()
+                                .last()
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        let macro_match = if last_word.is_empty() {
+                            None
+                        } else {
+                            expand_sql_macro_with_cursor(&last_word)
+                        };
+                        let can_accept_ghost = cursor_at_end && tab.ghost_completion.is_some();
+                        let has_any_tab_completion = tab.ai_error_fix.is_some()
+                            || macro_match.is_some()
+                            || can_accept_ghost
+                            || !tab.local_suggestions.is_empty();
+
+                        if has_any_tab_completion
+                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+                        {
+                            if let Some(new_cursor) = super::ai_panel::apply_ai_error_fix(tab) {
+                                tab.mark_sql_mutated();
+                                move_cursor_to_char = Some(new_cursor);
+                                keep_editor_focus = true;
+                            } else if let Some((expanded, cursor_offset)) = macro_match {
+                                let new_cursor = replace_at_cursor(
+                                    &mut tab.sql,
+                                    tab.cursor_index,
+                                    last_word.chars().count(),
+                                    expanded,
+                                );
+                                let base_chars =
+                                    new_cursor.saturating_sub(expanded.chars().count());
+                                tab.mark_sql_mutated();
+                                move_cursor_to_char = Some(base_chars + cursor_offset);
+                                keep_editor_focus = true;
+                            } else if can_accept_ghost
+                                && let Some(ghost) = tab.ghost_completion.take()
+                            {
+                                let new_cursor =
+                                    replace_at_cursor(&mut tab.sql, tab.cursor_index, 0, &ghost);
+                                tab.mark_sql_mutated();
+                                move_cursor_to_char = Some(new_cursor);
+                                keep_editor_focus = true;
+                            } else if !tab.local_suggestions.is_empty() {
+                                let idx = tab
+                                    .selected_suggestion_idx
+                                    .min(tab.local_suggestions.len() - 1);
+                                selected_suggestion = Some(tab.local_suggestions[idx].clone());
+                            }
+                        } else {
+                            for (idx, item) in tab.local_suggestions.iter().enumerate().take(8) {
+                                let num_key = match idx {
+                                    0 => Key::Num1,
+                                    1 => Key::Num2,
+                                    2 => Key::Num3,
+                                    3 => Key::Num4,
+                                    4 => Key::Num5,
+                                    5 => Key::Num6,
+                                    6 => Key::Num7,
+                                    7 => Key::Num8,
+                                    _ => break,
+                                };
+                                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, num_key)) {
+                                    selected_suggestion = Some(item.clone());
+                                    break;
+                                }
                             }
                         }
                     }
                 }
 
                 if let Some(item) = selected_suggestion {
+                    let live_prefix_chars = {
+                        let (prefix_before_cursor, _) =
+                            split_sql_at_cursor(&tab.sql, tab.cursor_index);
+                        if prefix_before_cursor.ends_with(char::is_whitespace) {
+                            0
+                        } else {
+                            prefix_before_cursor
+                                .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                                .next()
+                                .map(|tok| {
+                                    tok.rsplit_once('.')
+                                        .map(|(_, col)| col.chars().count())
+                                        .unwrap_or_else(|| tok.chars().count())
+                                })
+                                .unwrap_or(0)
+                        }
+                    };
                     let new_cursor = replace_at_cursor(
                         &mut tab.sql,
                         tab.cursor_index,
-                        tab.current_token_prefix.len(),
+                        live_prefix_chars,
                         &item.insert_text,
                     );
                     tab.local_suggestions.clear();
                     tab.selected_suggestion_idx = 0;
-                    tab.ghost_completion = None;
-                    tab.is_dirty = true;
+                    tab.mark_sql_mutated();
                     move_cursor_to_char = Some(new_cursor);
                     keep_editor_focus = true;
                 }
@@ -577,48 +662,53 @@ impl MysqlRustyApp {
 
                 // #18 Find / Replace shortcuts (Ctrl+F / Ctrl+H / F3 / Esc) & #37 NL2SQL (Ctrl+I)
                 let mut jump_to_match: Option<usize> = None;
-                ui.input_mut(|i| {
-                    if keymap.consume(i, crate::shortcuts::Action::Nl2Sql) {
-                        tab.nl2sql_open = !tab.nl2sql_open;
-                        if tab.nl2sql_open {
-                            tab.nl2sql_autofocus = true;
+                if shortcuts_active {
+                    ui.input_mut(|i| {
+                        if keymap.consume(i, crate::shortcuts::Action::Nl2Sql) {
+                            tab.nl2sql_open = !tab.nl2sql_open;
+                            if tab.nl2sql_open {
+                                tab.nl2sql_autofocus = true;
+                            }
+                        } else if keymap.consume(i, crate::shortcuts::Action::Find) {
+                            tab.find_open = true;
+                            tab.find_autofocus = true;
+                            if let Some(sel) = &tab.selected_sql {
+                                tab.find_opts.query =
+                                    sel.lines().next().unwrap_or(sel).to_string();
+                            }
+                        } else if keymap.consume(i, crate::shortcuts::Action::Replace) {
+                            tab.find_open = true;
+                            tab.replace_open = true;
+                            tab.find_autofocus = true;
+                            if let Some(sel) = &tab.selected_sql {
+                                tab.find_opts.query =
+                                    sel.lines().next().unwrap_or(sel).to_string();
+                            }
+                        } else if tab.find_open && i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                        {
+                            tab.find_open = false;
+                            tab.replace_open = false;
+                            keep_editor_focus = true;
+                        } else if tab.find_open
+                            && !tab.find_matches.is_empty()
+                            && keymap.consume(i, crate::shortcuts::Action::FindPrev)
+                        {
+                            let len = tab.find_matches.len();
+                            tab.find_current = if tab.find_current == 0 {
+                                len - 1
+                            } else {
+                                tab.find_current - 1
+                            };
+                            jump_to_match = Some(tab.find_current);
+                        } else if tab.find_open
+                            && !tab.find_matches.is_empty()
+                            && keymap.consume(i, crate::shortcuts::Action::FindNext)
+                        {
+                            tab.find_current = (tab.find_current + 1) % tab.find_matches.len();
+                            jump_to_match = Some(tab.find_current);
                         }
-                    } else if keymap.consume(i, crate::shortcuts::Action::Find) {
-                        tab.find_open = true;
-                        tab.find_autofocus = true;
-                        if let Some(sel) = &tab.selected_sql {
-                            tab.find_opts.query = sel.lines().next().unwrap_or(sel).to_string();
-                        }
-                    } else if keymap.consume(i, crate::shortcuts::Action::Replace) {
-                        tab.find_open = true;
-                        tab.replace_open = true;
-                        tab.find_autofocus = true;
-                        if let Some(sel) = &tab.selected_sql {
-                            tab.find_opts.query = sel.lines().next().unwrap_or(sel).to_string();
-                        }
-                    } else if tab.find_open && i.consume_key(egui::Modifiers::NONE, Key::Escape) {
-                        tab.find_open = false;
-                        tab.replace_open = false;
-                        keep_editor_focus = true;
-                    } else if tab.find_open
-                        && !tab.find_matches.is_empty()
-                        && keymap.consume(i, crate::shortcuts::Action::FindPrev)
-                    {
-                        let len = tab.find_matches.len();
-                        tab.find_current = if tab.find_current == 0 {
-                            len - 1
-                        } else {
-                            tab.find_current - 1
-                        };
-                        jump_to_match = Some(tab.find_current);
-                    } else if tab.find_open
-                        && !tab.find_matches.is_empty()
-                        && keymap.consume(i, crate::shortcuts::Action::FindNext)
-                    {
-                        tab.find_current = (tab.find_current + 1) % tab.find_matches.len();
-                        jump_to_match = Some(tab.find_current);
-                    }
-                });
+                    });
+                }
 
                 if tab.nl2sql_open {
                     let mut trigger_generate = false;
@@ -631,7 +721,7 @@ impl MysqlRustyApp {
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(8.0)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new("Prompt to SQL")
                                         .color(editor_palette.purple)
@@ -740,20 +830,30 @@ impl MysqlRustyApp {
                                 })
                             });
                         let ai_cfg = self.config.ai.clone();
+                        let dialect = self
+                            .active_session
+                            .as_ref()
+                            .map(|s| s.dialect())
+                            .unwrap_or(crate::dialect::Dialect::MySql);
                         let tab_id = tab.id.clone();
+                        let workspace_id = active_ws_id;
                         let tx = self.tx.clone();
                         self.rt.spawn(async move {
                             let res = crate::ai::generate_sql_from_natural_language(
-                                &prompt, &schema, &ai_cfg,
+                                &prompt, &schema, dialect, &ai_cfg,
                             )
                             .await
                             .map_err(|e| format!("{e:#}"));
-                            let _ = tx.send(AsyncEvent::Nl2SqlFinished { tab_id, result: res });
+                            let _ = tx.send(AsyncEvent::Nl2SqlFinished {
+                                workspace_id,
+                                tab_id,
+                                result: res,
+                            });
                         });
                     } else if let Some((sql_to_insert, and_run)) = insert_sql {
                         let new_cursor = replace_at_cursor(&mut tab.sql, tab.cursor_index, 0, &sql_to_insert);
                         tab.cursor_index = new_cursor;
-                        tab.is_dirty = true;
+                        tab.mark_sql_mutated();
                         tab.last_edit_instant = Some(std::time::Instant::now());
                         tab.nl2sql_open = false;
                         tab.nl2sql_result = None;
@@ -783,7 +883,7 @@ impl MysqlRustyApp {
                         .corner_radius(egui::CornerRadius::same(6))
                         .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let border_color = if tab.find_error.is_some() {
                                     editor_palette.danger
                                 } else {
@@ -901,7 +1001,7 @@ impl MysqlRustyApp {
                             });
 
                             if tab.replace_open {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut tab.replace_text)
                                             .hint_text("Replace with...")
@@ -928,7 +1028,7 @@ impl MysqlRustyApp {
                                 });
                             }
                             if let Some(err) = &tab.find_error {
-                                ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                                ui.colored_label(editor_palette.danger, err);
                             }
                         });
 
@@ -946,7 +1046,7 @@ impl MysqlRustyApp {
                                 &tab.replace_text,
                                 &tab.find_opts,
                             );
-                            tab.is_dirty = true;
+                            tab.mark_sql_mutated();
                             tab.last_edit_instant = Some(std::time::Instant::now());
                             recompute = true;
                         } else if do_replace_all {
@@ -957,8 +1057,7 @@ impl MysqlRustyApp {
                             );
                             if count > 0 {
                                 tab.sql = new_sql;
-                                tab.is_dirty = true;
-                                tab.sql_version = tab.sql_version.wrapping_add(1);
+                                tab.mark_sql_mutated();
                                 tab.last_edit_instant = Some(std::time::Instant::now());
                             }
                             recompute = true;
@@ -1005,6 +1104,7 @@ impl MysqlRustyApp {
 
                 let ghost_clone = tab.ghost_completion.clone();
                 let ai_error_fix_clone = tab.ai_error_fix.clone();
+                let sql_snapshot = tab.sql.clone();
                 let cursor_idx_snapshot = tab.cursor_index;
                 let find_ranges_clone = if tab.find_open {
                     tab.find_matches.clone()
@@ -1017,10 +1117,11 @@ impl MysqlRustyApp {
                     None
                 };
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let ghost_for_syntax = if ai_error_fix_clone.is_some() {
-                        None
-                    } else {
+                    let snapshot_matches = buf.as_str() == sql_snapshot;
+                    let ghost_for_syntax = if snapshot_matches && ai_error_fix_clone.is_none() {
                         ghost_clone.as_deref()
+                    } else {
+                        None
                     };
                     let mut job = crate::syntax::highlight_sql_with_palette(
                         buf.as_str(),
@@ -1029,14 +1130,16 @@ impl MysqlRustyApp {
                         editor_font_size,
                         &editor_palette,
                     );
-                    if !find_ranges_clone.is_empty() {
+                    if snapshot_matches && !find_ranges_clone.is_empty() {
                         crate::syntax::apply_background_ranges(
                             &mut job,
                             &find_ranges_clone,
                             find_current_clone,
                         );
                     }
-                    if let Some(fix) = &ai_error_fix_clone {
+                    if snapshot_matches
+                        && let Some(fix) = &ai_error_fix_clone
+                    {
                         crate::syntax::apply_error_fix_overlay(
                             &mut job,
                             &fix.strike_ranges,
@@ -1050,7 +1153,8 @@ impl MysqlRustyApp {
                 };
 
                 if vim_mode_enabled
-                    && ui.memory(|m| m.has_focus(editor_id))
+                    && shortcuts_active
+                    && editor_has_focus
                     && !tab.find_open
                     && !tab.nl2sql_open
                 {
@@ -1064,7 +1168,14 @@ impl MysqlRustyApp {
                             if let egui::Event::Text(t) = &ev
                                 && !is_insert
                             {
-                                for ch in t.chars() {
+                                for (byte_pos, ch) in t.char_indices() {
+                                    if tab.vim_state.mode == crate::vim::Mode::Insert {
+                                        let tail = &t[byte_pos..];
+                                        if !tail.is_empty() {
+                                            remaining.push(egui::Event::Text(tail.to_string()));
+                                        }
+                                        break;
+                                    }
                                     if tab.vim_state.handle_key(
                                         crate::vim::VimKey::Char(ch),
                                         &mut tab.sql,
@@ -1132,8 +1243,7 @@ impl MysqlRustyApp {
                     });
                     if vim_changed {
                         if tab.sql != sql_before_vim {
-                            tab.is_dirty = true;
-                            tab.sql_version = tab.sql_version.wrapping_add(1);
+                            tab.mark_sql_mutated();
                             tab.last_edit_instant = Some(std::time::Instant::now());
                         }
                         tab.cursor_index = cur;
@@ -1157,76 +1267,114 @@ impl MysqlRustyApp {
                 let (prefix_for_gutter, _) = split_sql_at_cursor(&tab.sql, tab.cursor_index);
                 let active_line_num = prefix_for_gutter.chars().filter(|&c| c == '\n').count() + 1;
                 let total_line_count = tab.sql.split('\n').count().max(1);
+                let max_editor_h = (ui.ctx().content_rect().height() * 0.65).max(180.0);
+                let editor_h = editor_height.clamp(100.0, max_editor_h);
 
                 let output = egui::ScrollArea::vertical()
-                    .id_salt("sql_editor_scroll")
-                    .max_height(210.0)
+                    .id_salt(("sql_editor_scroll", &tab.id))
+                    .min_scrolled_height(editor_h)
+                    .max_height(editor_h)
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
-                            if show_line_numbers {
+                            let gutter_rect = if show_line_numbers {
                                 let digits = total_line_count.to_string().len().max(2);
                                 let gutter_w = (digits as f32 * (editor_font_size * 0.62) + 14.0)
                                     .max(30.0);
-                                let row_h = ui.fonts_mut(|f| {
-                                    f.row_height(&egui::FontId::monospace(editor_font_size))
-                                });
-                                let lines_to_show = total_line_count.max(8);
-                                egui::Frame::new()
-                                    .fill(editor_palette.surface_bg)
-                                    .stroke(Stroke::new(1.0, editor_palette.border_subtle))
-                                    .corner_radius(egui::CornerRadius {
-                                        nw: 6,
-                                        sw: 6,
-                                        ne: 0,
-                                        se: 0,
-                                    })
-                                    .inner_margin(egui::Margin {
-                                        left: 4,
-                                        right: 6,
-                                        top: 3,
-                                        bottom: 3,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(gutter_w);
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        for ln in 1..=lines_to_show {
-                                            let is_cur = ln == active_line_num;
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(gutter_w, row_h),
-                                                egui::Sense::hover(),
-                                            );
-                                            if is_cur {
-                                                ui.painter().rect_filled(
-                                                    rect,
-                                                    2.0,
-                                                    editor_palette.accent_bg,
-                                                );
-                                            }
-                                            let color = if is_cur {
-                                                editor_palette.accent_text
-                                            } else if ln <= total_line_count {
-                                                editor_palette.muted_text
-                                            } else {
-                                                editor_palette.muted_text.gamma_multiply(0.35)
-                                            };
-                                            ui.painter().text(
-                                                egui::pos2(rect.right() - 2.0, rect.center().y),
-                                                egui::Align2::RIGHT_CENTER,
-                                                ln.to_string(),
-                                                egui::FontId::monospace(editor_font_size * 0.88),
-                                                color,
-                                            );
-                                        }
-                                    });
-                            }
-                            egui::TextEdit::multiline(&mut tab.sql)
+                                let min_h = editor_h.max(
+                                    ui.fonts_mut(|f| {
+                                        f.row_height(&egui::FontId::monospace(editor_font_size))
+                                    }) * total_line_count.max(8) as f32
+                                        + 6.0,
+                                );
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(gutter_w + 10.0, min_h),
+                                    egui::Sense::hover(),
+                                );
+                                Some(rect)
+                            } else {
+                                None
+                            };
+
+                            let edit_output = egui::TextEdit::multiline(&mut tab.sql)
                                 .id(editor_id)
                                 .font(egui::TextStyle::Monospace)
                                 .code_editor()
                                 .desired_rows(8)
                                 .desired_width(f32::INFINITY)
                                 .layouter(&mut layouter)
-                                .show(ui)
+                                .show(ui);
+
+                            if let Some(alloc_rect) = gutter_rect {
+                                let full_gutter = egui::Rect::from_min_max(
+                                    egui::pos2(alloc_rect.min.x, edit_output.response.rect.min.y),
+                                    egui::pos2(alloc_rect.max.x, edit_output.response.rect.max.y),
+                                );
+                                let painter = ui.painter_at(full_gutter);
+                                painter.rect_filled(
+                                    full_gutter,
+                                    egui::CornerRadius {
+                                        nw: 6,
+                                        sw: 6,
+                                        ne: 0,
+                                        se: 0,
+                                    },
+                                    editor_palette.surface_bg,
+                                );
+                                painter.rect_stroke(
+                                    full_gutter,
+                                    egui::CornerRadius {
+                                        nw: 6,
+                                        sw: 6,
+                                        ne: 0,
+                                        se: 0,
+                                    },
+                                    Stroke::new(1.0, editor_palette.border_subtle),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let mut logical_line = 1usize;
+                                let mut line_started = true;
+                                let font_id = egui::FontId::monospace(editor_font_size * 0.88);
+                                for placed_row in &edit_output.galley.rows {
+                                    let row_rect = placed_row.rect();
+                                    let y_top = edit_output.galley_pos.y + row_rect.min.y;
+                                    let y_bot = edit_output.galley_pos.y + row_rect.max.y;
+                                    let is_cur = logical_line == active_line_num;
+                                    if is_cur {
+                                        painter.rect_filled(
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(full_gutter.min.x + 2.0, y_top),
+                                                egui::pos2(full_gutter.max.x - 2.0, y_bot),
+                                            ),
+                                            2.0,
+                                            editor_palette.accent_bg,
+                                        );
+                                    }
+                                    if line_started {
+                                        let color = if is_cur {
+                                            editor_palette.accent_text
+                                        } else {
+                                            editor_palette.muted_text
+                                        };
+                                        painter.text(
+                                            egui::pos2(
+                                                full_gutter.right() - 6.0,
+                                                (y_top + y_bot) * 0.5,
+                                            ),
+                                            egui::Align2::RIGHT_CENTER,
+                                            logical_line.to_string(),
+                                            font_id.clone(),
+                                            color,
+                                        );
+                                    }
+                                    if placed_row.ends_with_newline {
+                                        logical_line += 1;
+                                        line_started = true;
+                                    } else {
+                                        line_started = false;
+                                    }
+                                }
+                            }
+                            edit_output
                         })
                         .inner
                     })
@@ -1259,28 +1407,9 @@ impl MysqlRustyApp {
                 let editor_resp = output.response;
                 editor_anchor_rect = Some(editor_resp.rect);
 
-                if editor_resp.has_focus() {
-                    ui.input_mut(|i| {
-                        let is_shift = i.modifiers.shift;
-                        if keymap.consume(i, crate::shortcuts::Action::RunStatement)
-                            || (is_shift && i.consume_key(Modifiers::NONE, Key::F5))
-                        {
-                            editor_run_stmt = true;
-                        } else if keymap.consume(i, crate::shortcuts::Action::RunQuery)
-                            || i.consume_key(Modifiers::NONE, Key::F5)
-                        {
-                            editor_run_query = true;
-                        }
-                    });
-                }
-
                 if editor_resp.changed() {
-                    tab.is_dirty = true;
+                    tab.mark_sql_mutated();
                     tab.selected_sql = None;
-                    tab.ai_error_fix = None;
-                    tab.ai_error_fix_loading = false;
-                    tab.ai_error_fix_req_id += 1;
-                    tab.sql_version = tab.sql_version.wrapping_add(1);
                     tab.last_edit_instant = Some(std::time::Instant::now());
                     let (sql_prefix, _) = split_sql_at_cursor(&tab.sql, tab.cursor_index);
                     let (prefix, suggestions) =
@@ -1337,7 +1466,10 @@ impl MysqlRustyApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button("+")
-                                .on_hover_text("Increase editor font size (Ctrl+=)")
+                                .on_hover_text(format!(
+                                    "Increase editor font size ({})",
+                                    keymap.label(crate::shortcuts::Action::ZoomIn)
+                                ))
                                 .clicked()
                             {
                                 editor_font_size = (editor_font_size + 1.0).clamp(10.0, 28.0);
@@ -1352,14 +1484,20 @@ impl MysqlRustyApp {
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text("Click to reset editor font size to 14px")
+                                .on_hover_text(format!(
+                                    "Click to reset editor font size to 14px ({})",
+                                    keymap.label(crate::shortcuts::Action::ZoomReset)
+                                ))
                                 .clicked()
                             {
                                 editor_font_size = 14.0;
                             }
                             if ui
                                 .small_button("-")
-                                .on_hover_text("Decrease editor font size (Ctrl+-)")
+                                .on_hover_text(format!(
+                                    "Decrease editor font size ({})",
+                                    keymap.label(crate::shortcuts::Action::ZoomOut)
+                                ))
                                 .clicked()
                             {
                                 editor_font_size = (editor_font_size - 1.0).clamp(10.0, 28.0);
@@ -1396,8 +1534,7 @@ impl MysqlRustyApp {
                                 tab.sql.clear();
                                 tab.selected_sql = None;
                                 tab.cursor_index = 0;
-                                tab.is_dirty = true;
-                                tab.sql_version = tab.sql_version.wrapping_add(1);
+                                tab.mark_sql_mutated();
                             }
                         });
                     });
@@ -1424,14 +1561,29 @@ impl MysqlRustyApp {
                             {
                                 let new_cursor =
                                     replace_at_cursor(&mut tab.sql, tab.cursor_index, 0, &ghost);
-                                tab.ghost_completion = None;
-                                tab.is_dirty = true;
+                                tab.mark_sql_mutated();
                                 clicked_new_cursor = Some(new_cursor);
                             }
                         }
 
                         let suggestions = tab.local_suggestions.clone();
-                        let prefix_len = tab.current_token_prefix.len();
+                        let prefix_len = {
+                            let (prefix_before_cursor, _) =
+                                split_sql_at_cursor(&tab.sql, tab.cursor_index);
+                            if prefix_before_cursor.ends_with(char::is_whitespace) {
+                                0
+                            } else {
+                                prefix_before_cursor
+                                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                                    .next()
+                                    .map(|tok| {
+                                        tok.rsplit_once('.')
+                                            .map(|(_, col)| col.chars().count())
+                                            .unwrap_or_else(|| tok.chars().count())
+                                    })
+                                    .unwrap_or(0)
+                            }
+                        };
                         let has_ghost = tab.ghost_completion.is_some();
                         let active_idx = tab
                             .selected_suggestion_idx
@@ -1599,20 +1751,46 @@ impl MysqlRustyApp {
                 self.status_banner = "Copied SQL to clipboard.".to_string();
             }
 
-            if editor_run_stmt {
-                self.execute_current_statement();
-            } else if editor_run_query {
+            if editor_run_query {
                 self.execute_current_tab_query(None);
             }
 
             if let Some(err_msg) = request_fix_with_ai {
                 self.show_ai_panel = true;
                 self.send_chat_prompt(Some(format!(
-                    "My SQL query failed with the following MySQL error:\n`{err_msg}`\nPlease fix the query and explain the cause."
+                    "My SQL query failed with the following error:\n`{err_msg}`\nPlease fix the query and explain the cause."
                 )));
             }
 
-            ui.separator();
+            // Draggable vertical splitter between SQL editor and bottom workspace
+            let splitter_w = ui.available_width();
+            let (splitter_rect, splitter_resp) =
+                ui.allocate_exact_size(egui::vec2(splitter_w, 6.0), egui::Sense::drag());
+            let is_splitter_hot = splitter_resp.hovered() || splitter_resp.dragged();
+            if is_splitter_hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if splitter_resp.dragged() {
+                let max_h = (ui.ctx().content_rect().height() * 0.65).max(180.0);
+                self.editor_height = (self.editor_height + splitter_resp.drag_delta().y)
+                    .clamp(100.0, max_h);
+            }
+            let splitter_color = if is_splitter_hot {
+                pal.accent
+            } else {
+                pal.border_subtle
+            };
+            ui.painter().hline(
+                splitter_rect.x_range(),
+                splitter_rect.center().y,
+                Stroke::new(1.0, splitter_color),
+            );
+            let pill_rect = egui::Rect::from_center_size(
+                splitter_rect.center(),
+                egui::vec2(36.0, 3.0),
+            );
+            ui.painter()
+                .rect_filled(pill_rect, egui::CornerRadius::same(2), splitter_color);
 
             // Bottom Workspace Tabs (Results Grid | ER Relationships | Execution Log)
             ui.horizontal(|ui| {
@@ -1708,10 +1886,10 @@ impl MysqlRustyApp {
                             return;
                         };
                         ui.horizontal(|ui| {
-                            if ui.button("▶ Run").clicked() {
+                            if ui.button("Run").clicked() {
                                 run_now = true;
                             }
-                            if ui.button("↙ Redock").clicked() {
+                            if ui.button("Redock").clicked() {
                                 redock = true;
                             }
                             if tab.is_running {
@@ -1757,14 +1935,42 @@ impl MysqlRustyApp {
                                         .layouter(&mut layouter),
                                 );
                                 if resp.changed() {
-                                    tab.is_dirty = true;
+                                    tab.mark_sql_mutated();
                                 }
                             });
 
                         ui.separator();
                         if let Some(err) = &tab.last_error {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                            ui.colored_label(palette.danger, err);
                         } else if let Some(res) = &tab.last_result {
+                            if res.truncated || res.rows.len() > 200 {
+                                let msg = if res.truncated && res.rows.len() > 200 {
+                                    format!(
+                                        "Query result was truncated at the server row limit; detached preview shows the first 200 of {} loaded rows. Redock to browse all rows.",
+                                        res.rows.len()
+                                    )
+                                } else if res.truncated {
+                                    format!(
+                                        "Query result was truncated at the configured row limit ({} rows loaded).",
+                                        res.rows.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Detached preview shows the first 200 of {} rows. Redock to browse all rows.",
+                                        res.rows.len()
+                                    )
+                                };
+                                palette
+                                    .banner_frame(palette.warning_bg, palette.warning)
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .small()
+                                                .color(palette.text_primary),
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            }
                             egui::ScrollArea::both()
                                 .id_salt(("detached_res_scroll", &tab.id))
                                 .show(ui, |ui| {
@@ -1816,7 +2022,7 @@ impl MysqlRustyApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("↙ Redock").clicked() {
+                                    if ui.button("Redock").clicked() {
                                         redock_er = true;
                                     }
                                 },

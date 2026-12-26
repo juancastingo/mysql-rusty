@@ -204,6 +204,10 @@ fn tool_definitions() -> Value {
                             "type": "string",
                             "description": "Single SQL statement to execute"
                         },
+                        "database": {
+                            "type": "string",
+                            "description": "Optional database name (defaults to the profile's configured database)"
+                        },
                         "max_rows": {
                             "type": "integer",
                             "description": "Optional maximum number of rows to return"
@@ -214,13 +218,17 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "explain_query",
-                "description": "Run EXPLAIN FORMAT=JSON on a single read-only SQL query to inspect its execution plan.",
+                "description": "Run EXPLAIN on a single read-only SQL query to inspect its execution plan.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "sql": {
                             "type": "string",
                             "description": "Single SQL query to explain"
+                        },
+                        "database": {
+                            "type": "string",
+                            "description": "Optional database name (defaults to the profile's configured database)"
                         }
                     },
                     "required": ["sql"]
@@ -286,6 +294,12 @@ async fn handle_tool_call(
                 for f in &schema.functions {
                     lines.push(format!("FUNCTION {}", f.name));
                 }
+                for tr in &schema.triggers {
+                    lines.push(format!("TRIGGER {} (ON {})", tr.name, tr.table));
+                }
+                for ev in &schema.events {
+                    lines.push(format!("EVENT {}", ev.name));
+                }
                 if lines.is_empty() {
                     format!("No objects found in database '{db}'.")
                 } else {
@@ -337,10 +351,13 @@ async fn handle_tool_call(
                         } else {
                             None
                         };
-                    session
-                        .execute_query(&db, &stmt, schema.as_ref(), Some(row_limit))
-                        .await
-                        .map(|res| {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        session.execute_query(&db, &stmt, schema.as_ref(), Some(row_limit)),
+                    )
+                    .await
+                    {
+                        Ok(res) => res.map(|res| {
                             let md = to_markdown_table(&res);
                             let mut out = if md.is_empty() {
                                 format!(
@@ -356,7 +373,15 @@ async fn handle_tool_call(
                                 ));
                             }
                             out
-                        })
+                        }),
+                        Err(_) => {
+                            session.interrupt_active_query();
+                            if let Some(conn_id) = session.editor_connection_id() {
+                                let _ = session.kill_query(conn_id).await;
+                            }
+                            Err(anyhow!("Query timed out after 30s and was cancelled"))
+                        }
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -365,29 +390,50 @@ async fn handle_tool_call(
             let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
             match validate_mcp_sql(sql, false) {
                 Ok(stmt) => {
-                    let db = resolve_db_arg(&args, default_db).unwrap_or_default();
-                    let explain_sql = match session.dialect() {
-                        crate::dialect::Dialect::MySql => format!("EXPLAIN FORMAT=JSON {stmt}"),
-                        crate::dialect::Dialect::Postgres => {
-                            format!("EXPLAIN (FORMAT JSON) {stmt}")
-                        }
-                        crate::dialect::Dialect::Sqlite => format!("EXPLAIN QUERY PLAN {stmt}"),
-                    };
-                    session
-                        .execute_query(&db, &explain_sql, None, Some(100))
-                        .await
-                        .map(|res| {
-                            if matches!(
-                                session.dialect(),
-                                crate::dialect::Dialect::MySql | crate::dialect::Dialect::Postgres
-                            ) && let Some(first_row) = res.rows.first()
-                                && let Some(first_cell) = first_row.first()
-                            {
-                                first_cell.display_text()
-                            } else {
-                                to_markdown_table(&res)
+                    let inner = crate::db::strip_leading_explain(stmt.trim().trim_end_matches(';'));
+                    if is_write_query(&inner) {
+                        Err(anyhow!("explain_query only supports read-only queries."))
+                    } else {
+                        let db = resolve_db_arg(&args, default_db).unwrap_or_default();
+                        let explain_sql = match session.dialect() {
+                            crate::dialect::Dialect::MySql => {
+                                format!("EXPLAIN FORMAT=JSON {inner}")
                             }
-                        })
+                            crate::dialect::Dialect::Postgres => {
+                                format!("EXPLAIN (FORMAT JSON) {inner}")
+                            }
+                            crate::dialect::Dialect::Sqlite => {
+                                format!("EXPLAIN QUERY PLAN {inner}")
+                            }
+                        };
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            session.execute_query(&db, &explain_sql, None, Some(100)),
+                        )
+                        .await
+                        {
+                            Ok(res) => res.map(|res| {
+                                if matches!(
+                                    session.dialect(),
+                                    crate::dialect::Dialect::MySql
+                                        | crate::dialect::Dialect::Postgres
+                                ) && let Some(first_row) = res.rows.first()
+                                    && let Some(first_cell) = first_row.first()
+                                {
+                                    first_cell.display_text()
+                                } else {
+                                    to_markdown_table(&res)
+                                }
+                            }),
+                            Err(_) => {
+                                session.interrupt_active_query();
+                                if let Some(conn_id) = session.editor_connection_id() {
+                                    let _ = session.kill_query(conn_id).await;
+                                }
+                                Err(anyhow!("EXPLAIN timed out after 30s and was cancelled"))
+                            }
+                        }
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -401,6 +447,79 @@ async fn handle_tool_call(
     }
 }
 
+async fn process_jsonrpc_line(
+    session: &ActiveSession,
+    cfg: &McpConfig,
+    profile: &ConnectionProfile,
+    trimmed: &str,
+) -> Option<JsonRpcResponse> {
+    let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        Ok(r) => r,
+        Err(err) => {
+            return Some(JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32700,
+                    message: format!("Parse error: {err}"),
+                }),
+            });
+        }
+    };
+
+    // Notifications have no id and expect no response.
+    let id = req.id.clone()?;
+
+    let response = match req.method.as_str() {
+        "initialize" => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "mysql-rusty-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            })),
+            error: None,
+        },
+        "ping" => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({})),
+            error: None,
+        },
+        "tools/list" => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(tool_definitions()),
+            error: None,
+        },
+        "tools/call" => {
+            let res = handle_tool_call(session, cfg, profile, &req.params).await;
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(res),
+                error: None,
+            }
+        }
+        other => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32601,
+                message: format!("Method not found: {other}"),
+            }),
+        },
+    };
+    Some(response)
+}
+
+#[cfg(test)]
 pub async fn serve_stdio_with<R: BufRead, W: Write>(
     session: &ActiveSession,
     cfg: &McpConfig,
@@ -419,80 +538,11 @@ pub async fn serve_stdio_with<R: BufRead, W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(err) => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("Parse error: {err}"),
-                    }),
-                };
-                serde_json::to_writer(&mut writer, &resp)?;
-                writeln!(writer)?;
-                writer.flush()?;
-                continue;
-            }
-        };
-
-        // Notifications have no id and expect no response.
-        let Some(id) = req.id.clone() else {
-            continue;
-        };
-
-        let response = match req.method.as_str() {
-            "initialize" => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "mysql-rusty-mcp",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                })),
-                error: None,
-            },
-            "ping" => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(json!({})),
-                error: None,
-            },
-            "tools/list" => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: Some(tool_definitions()),
-                error: None,
-            },
-            "tools/call" => {
-                let res = handle_tool_call(session, cfg, profile, &req.params).await;
-                JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id,
-                    result: Some(res),
-                    error: None,
-                }
-            }
-            other => JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: None,
-                error: Some(JsonRpcError {
-                    code: -32601,
-                    message: format!("Method not found: {other}"),
-                }),
-            },
-        };
-
-        serde_json::to_writer(&mut writer, &response)?;
-        writeln!(writer)?;
-        writer.flush()?;
+        if let Some(resp) = process_jsonrpc_line(session, cfg, profile, trimmed).await {
+            serde_json::to_writer(&mut writer, &resp)?;
+            writeln!(writer)?;
+            writer.flush()?;
+        }
     }
     Ok(())
 }
@@ -509,52 +559,46 @@ pub fn run_mcp_cli(args: &[String]) -> Result<()> {
         let mut effective_profile = profile.clone();
         let read_only = !cfg.allow_writes || effective_profile.read_only;
         effective_profile.read_only = read_only;
+        // Read-only mode is enforced at pool/connection initialization across MySQL, PostgreSQL, and SQLite.
         let session = ActiveSession::connect(effective_profile.clone()).await?;
-        if read_only {
-            let db = effective_profile.default_database.as_str();
-            match &session {
-                ActiveSession::RealMysql { .. } => {
-                    session
-                        .execute_query(db, "SET SESSION TRANSACTION READ ONLY", None, None)
-                        .await
-                        .context("Failed to enforce READ ONLY session on MySQL")?;
-                    let _ = session
-                        .execute_query(db, "SET SESSION max_execution_time = 30000", None, None)
-                        .await;
+
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<std::io::Result<String>>(32);
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = buf.trim().to_string();
+                        if !line.is_empty() && line_tx.blocking_send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = line_tx.blocking_send(Err(e));
+                        break;
+                    }
                 }
-                ActiveSession::Postgres { .. } => {
-                    session
-                        .execute_query(
-                            db,
-                            "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
-                            None,
-                            None,
-                        )
-                        .await
-                        .context("Failed to enforce READ ONLY session on PostgreSQL")?;
-                    let _ = session
-                        .execute_query(db, "SET statement_timeout = 30000", None, None)
-                        .await;
-                }
-                ActiveSession::Sqlite { .. } => {
-                    session
-                        .execute_query(db, "PRAGMA query_only = ON", None, None)
-                        .await
-                        .context("Failed to enforce READ ONLY session on SQLite")?;
-                }
-                ActiveSession::DemoSandbox { .. } => {}
+            }
+        });
+
+        let stdout = std::io::stdout();
+        while let Some(line_res) = line_rx.recv().await {
+            let trimmed = line_res?;
+            if let Some(resp) =
+                process_jsonrpc_line(&session, &cfg, &effective_profile, &trimmed).await
+            {
+                let mut payload = serde_json::to_vec(&resp)?;
+                payload.push(b'\n');
+                let mut out = stdout.lock();
+                out.write_all(&payload)?;
+                out.flush()?;
             }
         }
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        serve_stdio_with(
-            &session,
-            &cfg,
-            &effective_profile,
-            stdin.lock(),
-            stdout.lock(),
-        )
-        .await
+        Ok(())
     })
 }
 

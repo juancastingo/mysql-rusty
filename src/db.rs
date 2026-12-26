@@ -234,11 +234,54 @@ impl CellValue {
         }
     }
 
+    pub fn to_full_hex(&self) -> String {
+        match self {
+            Self::Bytes(b) => {
+                let mut s = String::with_capacity(b.len() * 2);
+                for byte in b {
+                    s.push_str(&format!("{byte:02x}"));
+                }
+                s
+            }
+            other => other.display_text(),
+        }
+    }
+
+    pub fn export_text(&self) -> String {
+        match self {
+            Self::Bytes(_) => format!("0x{}", self.to_full_hex()),
+            other => other.display_text(),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 
     pub fn from_mysql_value(val: Value) -> Self {
+        Self::from_mysql_value_inner(val, false)
+    }
+
+    pub fn from_mysql_value_typed(val: Value, col: &mysql_async::Column) -> Self {
+        use mysql_async::consts::ColumnType;
+        let col_type = col.column_type();
+        let is_binary = matches!(
+            col_type,
+            ColumnType::MYSQL_TYPE_BIT | ColumnType::MYSQL_TYPE_GEOMETRY
+        ) || (matches!(
+            col_type,
+            ColumnType::MYSQL_TYPE_BLOB
+                | ColumnType::MYSQL_TYPE_TINY_BLOB
+                | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                | ColumnType::MYSQL_TYPE_LONG_BLOB
+                | ColumnType::MYSQL_TYPE_STRING
+                | ColumnType::MYSQL_TYPE_VAR_STRING
+                | ColumnType::MYSQL_TYPE_VARCHAR
+        ) && col.character_set() == 63);
+        Self::from_mysql_value_inner(val, is_binary)
+    }
+
+    fn from_mysql_value_inner(val: Value, force_bytes: bool) -> Self {
         match val {
             Value::NULL => Self::Null,
             Value::Int(i) => Self::Integer(i),
@@ -248,23 +291,43 @@ impl CellValue {
             },
             Value::Float(f) => Self::Float(f as f64),
             Value::Double(d) => Self::Float(d),
-            Value::Bytes(bytes) => match String::from_utf8(bytes) {
-                Ok(s) => Self::Text(s),
-                Err(err) => Self::Bytes(err.into_bytes()),
-            },
+            Value::Bytes(bytes) => {
+                if force_bytes {
+                    Self::Bytes(bytes)
+                } else {
+                    match String::from_utf8(bytes) {
+                        Ok(s) => Self::Text(s),
+                        Err(err) => Self::Bytes(err.into_bytes()),
+                    }
+                }
+            }
             Value::Date(year, month, day, hour, minute, second, micro) => {
                 if hour == 0 && minute == 0 && second == 0 && micro == 0 {
                     Self::Text(format!("{year:04}-{month:02}-{day:02}"))
+                } else if micro > 0 {
+                    let frac = format!("{micro:06}");
+                    let trimmed = frac.trim_end_matches('0');
+                    Self::Text(format!(
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{trimmed}"
+                    ))
                 } else {
                     Self::Text(format!(
                         "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
                     ))
                 }
             }
-            Value::Time(is_neg, days, hours, minutes, seconds, _micro) => {
+            Value::Time(is_neg, days, hours, minutes, seconds, micro) => {
                 let sign = if is_neg { "-" } else { "" };
                 let total_hours = days * 24 + u32::from(hours);
-                Self::Text(format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}"))
+                if micro > 0 {
+                    let frac = format!("{micro:06}");
+                    let trimmed = frac.trim_end_matches('0');
+                    Self::Text(format!(
+                        "{sign}{total_hours:02}:{minutes:02}:{seconds:02}.{trimmed}"
+                    ))
+                } else {
+                    Self::Text(format!("{sign}{total_hours:02}:{minutes:02}:{seconds:02}"))
+                }
             }
         }
     }
@@ -292,8 +355,15 @@ pub struct PendingCellEdit {
     pub new_value: String,
 }
 
+static NEXT_RESULT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_result_id() -> u64 {
+    NEXT_RESULT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryResult {
+    pub result_id: u64,
     pub sql: String,
     pub database: String,
     pub columns: Vec<String>,
@@ -324,17 +394,28 @@ impl SshTunnelGuard {
 impl Drop for SshTunnelGuard {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
+        for _ in 0..5 {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
-/// Returns `true` if `err` represents a dropped or broken MySQL/SSH connection.
+/// Returns `true` if `err` represents a dropped or broken MySQL/PostgreSQL/SSH connection.
 pub fn is_connection_error(err: &anyhow::Error) -> bool {
     if let Some(mysql_err) = err.downcast_ref::<mysql_async::Error>() {
         return is_mysql_conn_err(mysql_err);
     }
+    if let Some(pg_err) = err.downcast_ref::<tokio_postgres::Error>() {
+        return pg_err.is_closed();
+    }
     let msg = err.to_string();
     msg.contains("SSH tunnel process exited")
+        || msg.contains("connection closed")
+        || msg.contains("Connection reset by peer")
+        || msg.contains("pool closed")
 }
 
 fn is_mysql_conn_err(err: &mysql_async::Error) -> bool {
@@ -363,6 +444,8 @@ pub enum ActiveSession {
     },
     Sqlite {
         conn: Arc<std::sync::Mutex<rusqlite::Connection>>,
+        interrupt_handle: Arc<rusqlite::InterruptHandle>,
+        read_only: bool,
         _path: std::path::PathBuf,
     },
     Postgres(Arc<crate::pg_db::PgSessionState>),
@@ -374,6 +457,15 @@ impl ActiveSession {
             Self::DemoSandbox { .. } | Self::RealMysql { .. } => crate::dialect::Dialect::MySql,
             Self::Sqlite { .. } => crate::dialect::Dialect::Sqlite,
             Self::Postgres(_) => crate::dialect::Dialect::Postgres,
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::RealMysql { read_only, .. } => *read_only,
+            Self::Sqlite { read_only, .. } => *read_only,
+            Self::Postgres(pg) => pg.read_only,
+            Self::DemoSandbox { .. } => false,
         }
     }
 
@@ -396,12 +488,18 @@ impl ActiveSession {
             }
             let path = std::path::PathBuf::from(&raw_path);
             let path_clone = path.clone();
-            let conn = tokio::task::spawn_blocking(move || {
-                crate::sqlite_db::open_sqlite_file(&path_clone)
+            let read_only = profile.read_only;
+            let (conn, interrupt_handle) = tokio::task::spawn_blocking(move || {
+                crate::sqlite_db::open_sqlite_file(&path_clone, read_only)
             })
             .await
             .map_err(|e| anyhow!("SQLite connect task failed: {e}"))??;
-            return Ok(Self::Sqlite { conn, _path: path });
+            return Ok(Self::Sqlite {
+                conn,
+                interrupt_handle,
+                read_only,
+                _path: path,
+            });
         }
 
         tracing::info!(
@@ -449,6 +547,9 @@ impl ActiveSession {
             let valid_ssh_token = |s: &str| {
                 !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
             };
+            if ssh_port == 0 || profile.port == 0 {
+                return Err(anyhow!("SSH port and target DB port must be > 0."));
+            }
             if !valid_ssh_token(&ssh_host)
                 || !valid_ssh_token(ssh_user)
                 || !valid_ssh_token(db_host)
@@ -458,7 +559,12 @@ impl ActiveSession {
                 ));
             }
 
-            let forward_spec = format!("{}:{}:{}", local_port, db_host, profile.port);
+            let forward_db_host = if db_host.contains(':') && !db_host.starts_with('[') {
+                format!("[{db_host}]")
+            } else {
+                db_host.to_string()
+            };
+            let forward_spec = format!("{}:{}:{}", local_port, forward_db_host, profile.port);
             let mut cmd = Command::new("ssh");
             cmd.kill_on_drop(true)
                 .arg("-N")
@@ -498,6 +604,33 @@ impl ActiveSession {
                 })
                 .context("Failed to start SSH tunnel subprocess (`ssh`)")?;
 
+            // Continuously drain stderr on a background task so the pipe never fills and deadlocks ssh.
+            let stderr_buf = Arc::new(Mutex::new(String::new()));
+            if let Some(err_pipe) = child.stderr.take() {
+                let buf_clone = Arc::clone(&stderr_buf);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncBufReadExt, BufReader};
+                    let mut lines = BufReader::new(err_pipe).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Ok(mut b) = buf_clone.lock()
+                            && b.len() < 64 * 1024
+                        {
+                            if !b.is_empty() {
+                                b.push('\n');
+                            }
+                            b.push_str(&line);
+                        }
+                    }
+                });
+            }
+
+            let read_stderr = || -> String {
+                stderr_buf
+                    .lock()
+                    .map(|b| b.trim().to_string())
+                    .unwrap_or_default()
+            };
+
             // Wait for SSH tunnel to establish and bind to local port (up to 15 seconds)
             let mut port_ready = false;
             let start = tokio::time::Instant::now();
@@ -506,12 +639,8 @@ impl ActiveSession {
             while start.elapsed() < timeout {
                 // 1. Check if SSH process exited prematurely (e.g. auth failure, unreachable host)
                 if let Ok(Some(exit_status)) = child.try_wait() {
-                    let mut err_msg = String::new();
-                    if let Some(mut err_pipe) = child.stderr.take() {
-                        use tokio::io::AsyncReadExt;
-                        let _ = err_pipe.read_to_string(&mut err_msg).await;
-                    }
-                    let clean_err = err_msg.trim();
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    let clean_err = read_stderr();
                     tracing::warn!(exit_status = %exit_status, error = %clean_err, "SSH tunnel exited prematurely");
                     return Err(anyhow!(
                         "SSH tunnel failed (exit code: {}):\n{}",
@@ -519,7 +648,7 @@ impl ActiveSession {
                         if clean_err.is_empty() {
                             "SSH process closed connection immediately. Check username (e.g. 'ec2-user' vs 'ubuntu'), private key permissions, and security groups."
                         } else {
-                            clean_err
+                            &clean_err
                         }
                     ));
                 }
@@ -540,18 +669,13 @@ impl ActiveSession {
 
             if !port_ready {
                 let _ = child.kill().await;
-                let mut err_msg = String::new();
-                if let Some(mut err_pipe) = child.stderr.take() {
-                    use tokio::io::AsyncReadExt;
-                    let _ = err_pipe.read_to_string(&mut err_msg).await;
-                }
-                let clean_err = err_msg.trim();
+                let clean_err = read_stderr();
                 return Err(anyhow!(
                     "Timed out waiting for SSH tunnel to open port 127.0.0.1:{local_port} (waited 15s).\n{}",
                     if clean_err.is_empty() {
                         "SSH tunnel did not bind local port in time. Check network latency or firewall."
                     } else {
-                        clean_err
+                        &clean_err
                     }
                 ));
             }
@@ -568,7 +692,7 @@ impl ActiveSession {
             return Ok(Self::Postgres(Arc::new(pg)));
         }
 
-        let base_builder = OptsBuilder::default()
+        let mut base_builder = OptsBuilder::default()
             .ip_or_hostname(&connect_host)
             .tcp_port(connect_port)
             .user(Some(profile.user.clone()))
@@ -582,6 +706,10 @@ impl ActiveSession {
             } else {
                 Some(profile.default_database.clone())
             });
+        if profile.read_only {
+            base_builder =
+                base_builder.init(vec!["SET SESSION transaction_read_only = 1".to_string()]);
+        }
 
         let host_for_err = connect_host.clone();
         let format_conn_err = move |e: anyhow::Error| -> anyhow::Error {
@@ -591,13 +719,25 @@ impl ActiveSession {
                 || err_str.contains("os error 61")
             {
                 anyhow::anyhow!(
-                    "Connection refused (os error 111): No MySQL/MariaDB service is listening on {host_for_err}:{connect_port}.\n\n\
-                     • If your database is running on your personal computer, note that mysql-rusty runs in a remote virtual machine, so '127.0.0.1' points to this remote VM. Enter your computer's public/LAN IP or use the built-in SSH Tunnel option.\n\
+                    "Connection refused: No MySQL/MariaDB service is listening on {host_for_err}:{connect_port}.\n\n\
+                     • Verify the database server is running, reachable from this machine, and listening on the configured host/port (or configure the built-in SSH Tunnel).\n\
                      • To test queries, ER diagrams, AI completion, and table designer without an external database, click 'Connect' on the built-in 'Sandbox Demo' profile in the Servers tab."
                 )
             } else {
                 e
             }
+        };
+
+        let is_tls_unsupported_mysql = |err: &mysql_async::Error| -> bool {
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            (msg.contains("tls") || msg.contains("ssl"))
+                && (msg.contains("not support")
+                    || msg.contains("unsupported")
+                    || msg.contains("server does not"))
+                || matches!(
+                    err,
+                    mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer)
+                )
         };
 
         let pool = match profile.ssl_mode {
@@ -631,17 +771,25 @@ impl ActiveSession {
                         ssl_pool
                     }
                     Err(ssl_err) => {
-                        // In Preferred mode, if SSL fails, gracefully fall back to unencrypted connection
-                        let plain_pool = Pool::new(base_builder.ssl_opts(None::<SslOpts>));
-                        match plain_pool.get_conn().await {
-                            Ok(mut conn) => {
-                                let _: Option<u8> = conn.query_first("SELECT 1").await?;
-                                plain_pool
+                        if is_tls_unsupported_mysql(&ssl_err) {
+                            tracing::warn!(
+                                error = %ssl_err,
+                                "MySQL server does not support TLS under SslMode::Preferred, falling back to plaintext"
+                            );
+                            let plain_pool = Pool::new(base_builder.ssl_opts(None::<SslOpts>));
+                            match plain_pool.get_conn().await {
+                                Ok(mut conn) => {
+                                    let _: Option<u8> = conn.query_first("SELECT 1").await?;
+                                    plain_pool
+                                }
+                                Err(_) => {
+                                    return Err(format_conn_err(anyhow::anyhow!(ssl_err)))
+                                        .context("Failed to connect to MySQL/MariaDB server");
+                                }
                             }
-                            Err(_) => {
-                                return Err(format_conn_err(anyhow::anyhow!(ssl_err)))
-                                    .context("Failed to connect to MySQL/MariaDB server");
-                            }
+                        } else {
+                            return Err(format_conn_err(anyhow::anyhow!(ssl_err)))
+                                .context("Failed to connect to MySQL/MariaDB server over SSL/TLS");
                         }
                     }
                 }
@@ -708,6 +856,15 @@ impl ActiveSession {
                 if id == 0 { None } else { Some(id) }
             }
             Self::DemoSandbox { .. } | Self::Sqlite { .. } | Self::Postgres(_) => None,
+        }
+    }
+
+    pub fn interrupt_active_query(&self) {
+        if let Self::Sqlite {
+            interrupt_handle, ..
+        } = self
+        {
+            interrupt_handle.interrupt();
         }
     }
 
@@ -783,7 +940,7 @@ impl ActiveSession {
                     .exec(
                         "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS \
                          FROM information_schema.TABLES \
-                         WHERE TABLE_SCHEMA = ? \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' \
                          ORDER BY TABLE_NAME",
                         (database,),
                     )
@@ -813,12 +970,12 @@ impl ActiveSession {
                         "SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
                          FROM information_schema.KEY_COLUMN_USAGE \
                          WHERE TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL \
-                         ORDER BY TABLE_NAME, COLUMN_NAME",
+                         ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
                         (database,),
                     )
                     .await?;
 
-                let idx_rows: Vec<(String, String, String, u8, String)> = conn
+                let idx_rows: Vec<(String, String, Option<String>, u8, String)> = conn
                     .exec(
                         "SELECT TABLE_NAME, INDEX_NAME, COLUMN_NAME, NON_UNIQUE, INDEX_TYPE \
                          FROM information_schema.STATISTICS \
@@ -854,13 +1011,15 @@ impl ActiveSession {
                 }
 
                 let mut idxs_by_table: HashMap<String, Vec<IndexInfo>> = HashMap::new();
-                for (t_name, idx_name, col_name, non_unique, idx_type) in idx_rows {
-                    idxs_by_table.entry(t_name).or_default().push(IndexInfo {
-                        index_name: idx_name,
-                        column_name: col_name,
-                        non_unique: non_unique != 0,
-                        index_type: idx_type,
-                    });
+                for (t_name, idx_name, col_name_opt, non_unique, idx_type) in idx_rows {
+                    if let Some(col_name) = col_name_opt {
+                        idxs_by_table.entry(t_name).or_default().push(IndexInfo {
+                            index_name: idx_name,
+                            column_name: col_name,
+                            non_unique: non_unique != 0,
+                            index_type: idx_type,
+                        });
+                    }
                 }
 
                 let mut tables = Vec::with_capacity(tables_rows.len());
@@ -877,7 +1036,7 @@ impl ActiveSession {
                 }
 
                 type ViewRow = (String, Option<String>, Option<String>, Option<String>);
-                let view_rows: Vec<ViewRow> = conn
+                let view_rows: Vec<ViewRow> = match conn
                     .exec(
                         "SELECT TABLE_NAME, DEFINER, IS_UPDATABLE, VIEW_DEFINITION
                          FROM information_schema.VIEWS
@@ -886,7 +1045,13 @@ impl ActiveSession {
                         (database,),
                     )
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        tracing::warn!(database, error = %err, "Failed to introspect views");
+                        Vec::new()
+                    }
+                };
                 let views = view_rows
                     .into_iter()
                     .map(|(name, definer, is_updatable, definition)| ViewInfo {
@@ -904,8 +1069,8 @@ impl ActiveSession {
                     Option<String>,
                     Option<String>,
                 );
-                let routine_rows: Vec<RoutineRow> =
-                    conn.exec(
+                let routine_rows: Vec<RoutineRow> = match conn
+                    .exec(
                         "SELECT ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, DEFINER, ROUTINE_DEFINITION
                          FROM information_schema.ROUTINES
                          WHERE ROUTINE_SCHEMA = ?
@@ -913,7 +1078,13 @@ impl ActiveSession {
                         (database,),
                     )
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        tracing::warn!(database, error = %err, "Failed to introspect routines");
+                        Vec::new()
+                    }
+                };
                 let mut procedures = Vec::new();
                 let mut functions = Vec::new();
                 for (name, r_type, dtd, definer, defn) in routine_rows {
@@ -931,16 +1102,23 @@ impl ActiveSession {
                     }
                 }
 
-                let trigger_rows: Vec<(String, String, String, String, Option<String>)> = conn
-                    .exec(
-                        "SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_TIMING, ACTION_STATEMENT
-                         FROM information_schema.TRIGGERS
-                         WHERE TRIGGER_SCHEMA = ?
-                         ORDER BY TRIGGER_NAME",
-                        (database,),
-                    )
-                    .await
-                    .unwrap_or_default();
+                let trigger_rows: Vec<(String, String, String, String, Option<String>)> =
+                    match conn
+                        .exec(
+                            "SELECT TRIGGER_NAME, EVENT_MANIPULATION, EVENT_OBJECT_TABLE, ACTION_TIMING, ACTION_STATEMENT
+                             FROM information_schema.TRIGGERS
+                             WHERE TRIGGER_SCHEMA = ?
+                             ORDER BY TRIGGER_NAME",
+                            (database,),
+                        )
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            tracing::warn!(database, error = %err, "Failed to introspect triggers");
+                            Vec::new()
+                        }
+                    };
                 let triggers = trigger_rows
                     .into_iter()
                     .map(|(name, event, table, timing, stmt)| TriggerInfo {
@@ -959,8 +1137,8 @@ impl ActiveSession {
                     Option<String>,
                     Option<String>,
                 );
-                let event_rows: Vec<EventRow> =
-                    conn.exec(
+                let event_rows: Vec<EventRow> = match conn
+                    .exec(
                         "SELECT EVENT_NAME, STATUS, CAST(EXECUTE_AT AS CHAR), CAST(INTERVAL_VALUE AS CHAR), INTERVAL_FIELD
                          FROM information_schema.EVENTS
                          WHERE EVENT_SCHEMA = ?
@@ -968,7 +1146,13 @@ impl ActiveSession {
                         (database,),
                     )
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        tracing::warn!(database, error = %err, "Failed to introspect events");
+                        Vec::new()
+                    }
+                };
                 let events = event_rows
                     .into_iter()
                     .map(
@@ -1018,14 +1202,21 @@ impl ActiveSession {
                 let conn = Arc::clone(conn);
                 let db = database.to_string();
                 let sql_owned = trimmed.to_string();
+                let schema_owned = schema.cloned();
                 tokio::task::spawn_blocking(move || {
-                    crate::sqlite_db::execute_query(&conn, &db, &sql_owned, max_rows)
+                    crate::sqlite_db::execute_query(
+                        &conn,
+                        &db,
+                        &sql_owned,
+                        schema_owned.as_ref(),
+                        max_rows,
+                    )
                 })
                 .await
                 .map_err(|e| anyhow!("SQLite task failed: {e}"))?
             }
             Self::Postgres(pg) => {
-                crate::pg_db::execute_query(pg, database, trimmed, max_rows).await
+                crate::pg_db::execute_query(pg, database, trimmed, schema, max_rows).await
             }
             Self::RealMysql {
                 pool,
@@ -1044,7 +1235,10 @@ impl ActiveSession {
                     *read_only,
                 )
                 .await?;
-                let conn = guard.as_mut().expect("editor_conn initialized");
+                // Take ownership so task abort/cancellation drops a mid-stream socket instead of reusing it.
+                let mut conn = guard.take().expect("editor_conn initialized");
+                let conn_id_saved = u64::from(conn.id());
+                editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
 
                 let db_trimmed = database.trim();
                 if !db_trimmed.is_empty() {
@@ -1059,9 +1253,11 @@ impl ActiveSession {
                         );
                         if let Err(err) = conn.query_drop(use_stmt).await {
                             if Self::is_connection_error(&err) {
-                                *guard = None;
                                 *editor_current_db.lock().await = None;
-                                editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                editor_conn_id
+                                    .store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                                *guard = Some(conn);
                             }
                             return Err(err.into());
                         }
@@ -1074,9 +1270,11 @@ impl ActiveSession {
                     Err(err) => {
                         tracing::warn!(database, error = %err, "SQL query execution failed");
                         if Self::is_connection_error(&err) {
-                            *guard = None;
                             *editor_current_db.lock().await = None;
-                            editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            editor_conn_id
+                                .store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                            *guard = Some(conn);
                         }
                         return Err(err.into());
                     }
@@ -1087,11 +1285,13 @@ impl ActiveSession {
                 {
                     *editor_current_db.lock().await = None;
                 }
-                let columns: Vec<String> = result
+                let col_defs: Vec<mysql_async::Column> = result
                     .columns()
                     .as_ref()
-                    .map(|cols| cols.iter().map(|c| c.name_str().into_owned()).collect())
+                    .map(|cols| cols.iter().cloned().collect())
                     .unwrap_or_default();
+                let columns: Vec<String> =
+                    col_defs.iter().map(|c| c.name_str().into_owned()).collect();
 
                 let mut rows: Vec<Vec<CellValue>> = Vec::new();
                 let mut truncated = false;
@@ -1103,9 +1303,9 @@ impl ActiveSession {
                                 continue;
                             }
                             let mut cells = Vec::with_capacity(columns.len());
-                            for idx in 0..columns.len() {
+                            for (idx, col) in col_defs.iter().enumerate() {
                                 let val = row.take::<Value, _>(idx).unwrap_or(Value::NULL);
-                                cells.push(CellValue::from_mysql_value(val));
+                                cells.push(CellValue::from_mysql_value_typed(val, col));
                             }
                             rows.push(cells);
                         }
@@ -1113,9 +1313,11 @@ impl ActiveSession {
                         Err(err) => {
                             drop(result);
                             if Self::is_connection_error(&err) {
-                                *guard = None;
                                 *editor_current_db.lock().await = None;
-                                editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                editor_conn_id
+                                    .store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                                *guard = Some(conn);
                             }
                             return Err(err.into());
                         }
@@ -1124,6 +1326,10 @@ impl ActiveSession {
                 let affected = result.affected_rows();
                 let last_id = result.last_insert_id();
                 drop(result);
+
+                // Stream completed cleanly — return socket to editor_conn slot.
+                editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                *guard = Some(conn);
 
                 let duration_ms = start.elapsed().as_millis() as u64;
                 tracing::info!(
@@ -1154,6 +1360,7 @@ impl ActiveSession {
                 };
 
                 Ok(QueryResult {
+                    result_id: next_result_id(),
                     sql: trimmed.to_string(),
                     database: database.to_string(),
                     columns,
@@ -1181,7 +1388,14 @@ impl ActiveSession {
         }
 
         match self {
-            Self::Sqlite { conn, .. } => {
+            Self::Sqlite {
+                conn, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!(
+                        "Connection is in Read-Only mode. Inline edits are prohibited."
+                    ));
+                }
                 let conn = Arc::clone(conn);
                 let tbl = table.to_string();
                 let edits_owned = edits.to_vec();
@@ -1197,29 +1411,56 @@ impl ActiveSession {
                     .tables
                     .lock()
                     .map_err(|_| anyhow!("Demo table store poisoned"))?;
-                if let Some(tbl) = guard.get_mut(table) {
-                    let mut count = 0;
-                    for edit in edits {
-                        if let Some(row) = tbl.rows.get_mut(edit.row_idx)
-                            && let Some(cell) = row.get_mut(edit.col_idx)
+                let bare_table = table
+                    .rsplit_once('.')
+                    .map(|(_, t)| t)
+                    .unwrap_or(table)
+                    .trim_matches(|c| c == '`' || c == '"');
+                let Some(tbl) = guard.get_mut(bare_table) else {
+                    return Err(anyhow!("Table `{table}` not found in Sandbox environment"));
+                };
+                let mut count = 0u64;
+                for edit in edits {
+                    let Some(pk_idx) = tbl
+                        .columns
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(&edit.pk_column))
+                    else {
+                        return Err(anyhow!(
+                            "Primary key column `{}` not found in `{table}`",
+                            edit.pk_column
+                        ));
+                    };
+                    let Some(col_idx) = tbl
+                        .columns
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(&edit.column_name))
+                    else {
+                        return Err(anyhow!(
+                            "Column `{}` not found in `{table}`",
+                            edit.column_name
+                        ));
+                    };
+                    if let Some(row) = tbl.rows.iter_mut().find(|r| {
+                        r.get(pk_idx)
+                            .is_some_and(|c| c.display_text() == edit.pk_value)
+                    }) && let Some(cell) = row.get_mut(col_idx)
+                    {
+                        if edit.new_value.eq_ignore_ascii_case("NULL") {
+                            *cell = CellValue::Null;
+                        } else if let Ok(i) = edit.new_value.parse::<i64>() {
+                            *cell = CellValue::Integer(i);
+                        } else if let Ok(f) = edit.new_value.parse::<f64>()
+                            && f.is_finite()
                         {
-                            if edit.new_value.eq_ignore_ascii_case("NULL") {
-                                *cell = CellValue::Null;
-                            } else if let Ok(i) = edit.new_value.parse::<i64>() {
-                                *cell = CellValue::Integer(i);
-                            } else if let Ok(f) = edit.new_value.parse::<f64>()
-                                && f.is_finite()
-                            {
-                                *cell = CellValue::Float(f);
-                            } else {
-                                *cell = CellValue::Text(edit.new_value.clone());
-                            }
-                            count += 1;
+                            *cell = CellValue::Float(f);
+                        } else {
+                            *cell = CellValue::Text(edit.new_value.clone());
                         }
+                        count += 1;
                     }
-                    return Ok(count);
                 }
-                Err(anyhow!("Table `{table}` not found in Sandbox environment"))
+                Ok(count)
             }
             Self::RealMysql {
                 pool,
@@ -1229,6 +1470,11 @@ impl ActiveSession {
                 read_only,
                 ..
             } => {
+                if *read_only {
+                    return Err(anyhow!(
+                        "Connection is in Read-Only mode. Inline edits are prohibited."
+                    ));
+                }
                 let mut guard = Self::lock_editor_conn(
                     pool,
                     editor_conn,
@@ -1237,13 +1483,30 @@ impl ActiveSession {
                     *read_only,
                 )
                 .await?;
-                let conn = guard.as_mut().expect("editor_conn initialized");
+                let mut conn = guard.take().expect("editor_conn initialized");
+                let conn_id_saved = u64::from(conn.id());
+                editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
+
+                if let Err(err) = conn.query_drop("START TRANSACTION").await {
+                    if Self::is_connection_error(&err) {
+                        *editor_current_db.lock().await = None;
+                    } else {
+                        editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                        *guard = Some(conn);
+                    }
+                    return Err(err.into());
+                }
+
+                let d = crate::dialect::Dialect::MySql;
+                let q_tbl = if table.contains('.') {
+                    d.quote_table_ref(table)
+                } else {
+                    d.quote_qualified(database, table)
+                };
                 let mut total_affected = 0;
                 for edit in edits {
-                    let d = crate::dialect::Dialect::MySql;
                     let stmt = format!(
-                        "UPDATE {} SET {} = ? WHERE {} = ?",
-                        d.quote_qualified(database, table),
+                        "UPDATE {q_tbl} SET {} = ? WHERE {} = ?",
                         d.quote_ident(&edit.column_name),
                         d.quote_ident(&edit.pk_column)
                     );
@@ -1254,15 +1517,184 @@ impl ActiveSession {
                     };
                     if let Err(err) = conn.exec_drop(stmt, (new_val, edit.pk_value.clone())).await {
                         if Self::is_connection_error(&err) {
-                            *guard = None;
                             *editor_current_db.lock().await = None;
-                            editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                            editor_conn_id
+                                .store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                            *guard = Some(conn);
                         }
                         return Err(err.into());
                     }
                     total_affected += conn.affected_rows();
                 }
+
+                if let Err(err) = conn.query_drop("COMMIT").await {
+                    if Self::is_connection_error(&err) {
+                        *editor_current_db.lock().await = None;
+                    } else {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                        *guard = Some(conn);
+                    }
+                    return Err(err.into());
+                }
+
+                editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                *guard = Some(conn);
                 Ok(total_affected)
+            }
+        }
+    }
+
+    pub async fn apply_row_deletes(
+        &self,
+        database: &str,
+        table: &str,
+        pk_col: &str,
+        pk_values: &[CellValue],
+    ) -> Result<u64> {
+        if pk_values.is_empty() {
+            return Ok(0);
+        }
+
+        match self {
+            Self::Sqlite {
+                conn, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!(
+                        "Connection is in Read-Only mode. Row deletes are prohibited."
+                    ));
+                }
+                let conn = Arc::clone(conn);
+                let tbl = table.to_string();
+                let pk = pk_col.to_string();
+                let vals = pk_values.to_vec();
+                tokio::task::spawn_blocking(move || {
+                    crate::sqlite_db::apply_row_deletes(&conn, &tbl, &pk, &vals)
+                })
+                .await
+                .map_err(|e| anyhow!("SQLite task failed: {e}"))?
+            }
+            Self::Postgres(pg) => {
+                crate::pg_db::apply_row_deletes(pg, database, table, pk_col, pk_values).await
+            }
+            Self::DemoSandbox { store, .. } => {
+                let mut guard = store
+                    .tables
+                    .lock()
+                    .map_err(|_| anyhow!("Demo table store poisoned"))?;
+                let bare_table = table
+                    .rsplit_once('.')
+                    .map(|(_, t)| t)
+                    .unwrap_or(table)
+                    .trim_matches(|c| c == '`' || c == '"');
+                let Some(tbl) = guard.get_mut(bare_table) else {
+                    return Err(anyhow!("Table `{table}` not found in Sandbox environment"));
+                };
+                let Some(pk_idx) = tbl
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(pk_col))
+                else {
+                    return Err(anyhow!(
+                        "Primary key column `{pk_col}` not found in `{table}`"
+                    ));
+                };
+                let before = tbl.rows.len();
+                tbl.rows.retain(|row| {
+                    let Some(cell) = row.get(pk_idx) else {
+                        return true;
+                    };
+                    !pk_values.contains(cell)
+                });
+                Ok((before - tbl.rows.len()) as u64)
+            }
+            Self::RealMysql {
+                pool,
+                editor_conn,
+                editor_current_db,
+                editor_conn_id,
+                read_only,
+                ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!(
+                        "Connection is in Read-Only mode. Row deletes are prohibited."
+                    ));
+                }
+                let mut guard = Self::lock_editor_conn(
+                    pool,
+                    editor_conn,
+                    editor_current_db,
+                    editor_conn_id,
+                    *read_only,
+                )
+                .await?;
+                let mut conn = guard.take().expect("editor_conn initialized");
+                let conn_id_saved = u64::from(conn.id());
+                editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
+
+                let d = crate::dialect::Dialect::MySql;
+                let q_tbl = if table.contains('.') {
+                    d.quote_table_ref(table)
+                } else {
+                    d.quote_qualified(database, table)
+                };
+                let q_pk = d.quote_ident(pk_col);
+                let stmt = format!("DELETE FROM {q_tbl} WHERE {q_pk} = ? LIMIT 1");
+
+                if let Err(err) = conn.query_drop("START TRANSACTION").await {
+                    if Self::is_connection_error(&err) {
+                        *editor_current_db.lock().await = None;
+                    } else {
+                        editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                        *guard = Some(conn);
+                    }
+                    return Err(err.into());
+                }
+                let mut total_deleted = 0u64;
+                for pk_val in pk_values {
+                    if pk_val.is_null() {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                        *guard = Some(conn);
+                        return Err(anyhow!("Cannot delete row with NULL primary key"));
+                    }
+                    let param = match pk_val {
+                        CellValue::Null => Value::NULL,
+                        CellValue::Integer(i) => Value::Int(*i),
+                        CellValue::Float(f) => Value::Double(*f),
+                        CellValue::Text(s) => Value::Bytes(s.as_bytes().to_vec()),
+                        CellValue::Bytes(b) => Value::Bytes(b.clone()),
+                    };
+                    if let Err(err) = conn.exec_drop(&stmt, (param,)).await {
+                        if Self::is_connection_error(&err) {
+                            *editor_current_db.lock().await = None;
+                        } else {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                            editor_conn_id
+                                .store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                            *guard = Some(conn);
+                        }
+                        return Err(err.into());
+                    }
+                    total_deleted += conn.affected_rows();
+                }
+                if let Err(err) = conn.query_drop("COMMIT").await {
+                    if Self::is_connection_error(&err) {
+                        *editor_current_db.lock().await = None;
+                    } else {
+                        let _ = conn.query_drop("ROLLBACK").await;
+                        editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                        *guard = Some(conn);
+                    }
+                    return Err(err.into());
+                }
+                editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                *guard = Some(conn);
+                Ok(total_deleted)
             }
         }
     }
@@ -1315,6 +1747,7 @@ impl ActiveSession {
                     ],
                 ];
                 Ok(QueryResult {
+                    result_id: next_result_id(),
                     sql: "SHOW FULL PROCESSLIST".to_string(),
                     database: "mysql".to_string(),
                     columns,
@@ -1352,6 +1785,7 @@ impl ActiveSession {
                 let duration_ms = start.elapsed().as_millis().max(1) as u64;
 
                 Ok(QueryResult {
+                    result_id: next_result_id(),
                     sql: "SHOW FULL PROCESSLIST".to_string(),
                     database: "mysql".to_string(),
                     columns,
@@ -1576,18 +2010,20 @@ impl ActiveSession {
                     crate::dialect::Dialect::MySql.quote_qualified(db, table)
                 );
                 let mut result = conn.query_iter(sql).await?;
-                let columns: Vec<String> = result
+                let col_defs: Vec<mysql_async::Column> = result
                     .columns()
                     .as_ref()
-                    .map(|cols| cols.iter().map(|c| c.name_str().into_owned()).collect())
+                    .map(|cols| cols.iter().cloned().collect())
                     .unwrap_or_default();
+                let columns: Vec<String> =
+                    col_defs.iter().map(|c| c.name_str().into_owned()).collect();
                 let batch_cap = batch.max(1);
                 let mut buf: Vec<Vec<CellValue>> = Vec::with_capacity(batch_cap);
                 while let Some(mut row) = result.next().await? {
                     let mut cells = Vec::with_capacity(columns.len());
-                    for idx in 0..columns.len() {
+                    for (idx, col) in col_defs.iter().enumerate() {
                         let val = row.take::<Value, _>(idx).unwrap_or(Value::NULL);
-                        cells.push(CellValue::from_mysql_value(val));
+                        cells.push(CellValue::from_mysql_value_typed(val, col));
                     }
                     buf.push(cells);
                     if buf.len() >= batch_cap {
@@ -1643,6 +2079,7 @@ impl ActiveSession {
         match self {
             Self::Sqlite { .. } | Self::Postgres(_) => Err(anyhow!("Not supported for this engine")),
             Self::DemoSandbox { .. } => Ok(QueryResult {
+                result_id: next_result_id(),
                 sql: "/* performance_schema digests (demo) */".to_string(),
                 database: schema_filter.unwrap_or("shop").to_string(),
                 columns: vec![
@@ -1745,6 +2182,7 @@ impl ActiveSession {
                 }
                 let duration_ms = start.elapsed().as_millis() as u64;
                 Ok(QueryResult {
+                    result_id: next_result_id(),
                     sql,
                     database: schema_filter.unwrap_or_default().to_string(),
                     columns,
@@ -1767,7 +2205,12 @@ impl ActiveSession {
             Self::Sqlite { .. } | Self::Postgres(_) => {
                 Err(anyhow!("Not supported for this engine"))
             }
-            Self::RealMysql { pool, .. } => {
+            Self::RealMysql {
+                pool, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!("Connection is in read-only mode"));
+                }
                 let mut conn = pool.get_conn().await?;
                 conn.query_drop(
                     "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest",
@@ -1780,7 +2223,8 @@ impl ActiveSession {
 
     pub async fn tls_status(&self) -> (Option<String>, Option<String>) {
         match self {
-            Self::DemoSandbox { .. } | Self::Sqlite { .. } | Self::Postgres(_) => (None, None),
+            Self::DemoSandbox { .. } | Self::Sqlite { .. } => (None, None),
+            Self::Postgres(pg) => crate::pg_db::tls_status(pg).await,
             Self::RealMysql { pool, .. } => {
                 let Ok(mut conn) = pool.get_conn().await else {
                     return (None, None);
@@ -1906,19 +2350,7 @@ impl ActiveSession {
             .next()
             .ok_or_else(|| anyhow!("No SQL statement to explain."))?;
         let trimmed = stmt.trim().trim_end_matches(';').trim();
-        let target_sql = if trimmed
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("EXPLAIN"))
-        {
-            trimmed
-                .split_once(char::is_whitespace)
-                .map(|(_, rest)| rest.trim())
-                .unwrap_or(trimmed)
-                .to_string()
-        } else {
-            trimmed.to_string()
-        };
+        let target_sql = strip_leading_explain(trimmed);
 
         if crate::syntax::is_write_query(&target_sql) {
             return Err(anyhow!(
@@ -2001,23 +2433,42 @@ impl ActiveSession {
                     Option<String>,
                     Option<String>,
                 );
-                let rows: Vec<UserRow> = conn
+                let primary: std::result::Result<Vec<UserRow>, _> = conn
                     .query(
                         "SELECT user, host, plugin, account_locked, password_expired
                          FROM mysql.user
                          ORDER BY user, host",
                     )
-                    .await?;
-                Ok(rows
-                    .into_iter()
-                    .map(|(user, host, plugin, locked, expired)| UserInfo {
-                        user,
-                        host,
-                        plugin: plugin.unwrap_or_else(|| "caching_sha2_password".to_string()),
-                        account_locked: locked.as_deref() == Some("Y"),
-                        password_expired: expired.as_deref() == Some("Y"),
-                    })
-                    .collect())
+                    .await;
+                match primary {
+                    Ok(rows) => Ok(rows
+                        .into_iter()
+                        .map(|(user, host, plugin, locked, expired)| UserInfo {
+                            user,
+                            host,
+                            plugin: plugin.unwrap_or_else(|| "caching_sha2_password".to_string()),
+                            account_locked: locked.as_deref() == Some("Y"),
+                            password_expired: expired.as_deref() == Some("Y"),
+                        })
+                        .collect()),
+                    Err(_) => {
+                        type MariaUserRow = (String, String, Option<String>);
+                        let rows: Vec<MariaUserRow> = conn
+                            .query("SELECT user, host, plugin FROM mysql.user ORDER BY user, host")
+                            .await?;
+                        Ok(rows
+                            .into_iter()
+                            .map(|(user, host, plugin)| UserInfo {
+                                user,
+                                host,
+                                plugin: plugin
+                                    .unwrap_or_else(|| "mysql_native_password".to_string()),
+                                account_locked: false,
+                                password_expired: false,
+                            })
+                            .collect())
+                    }
+                }
             }
         }
     }
@@ -2083,7 +2534,12 @@ impl ActiveSession {
                 ));
                 Ok(())
             }
-            Self::RealMysql { pool, .. } => {
+            Self::RealMysql {
+                pool, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!("Connection is in read-only mode"));
+                }
                 let mut conn = pool.get_conn().await?;
                 conn.query_drop(sql).await?;
                 Ok(())
@@ -2109,7 +2565,12 @@ impl ActiveSession {
                 guard.retain(|(u, _)| !(u.user == user && u.host == host));
                 Ok(())
             }
-            Self::RealMysql { pool, .. } => {
+            Self::RealMysql {
+                pool, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!("Connection is in read-only mode"));
+                }
                 let mut conn = pool.get_conn().await?;
                 conn.query_drop(sql).await?;
                 Ok(())
@@ -2134,7 +2595,12 @@ impl ActiveSession {
             Self::Sqlite { .. } | Self::Postgres(_) => {
                 Err(anyhow!("Not supported for this engine"))
             }
-            Self::RealMysql { pool, .. } => {
+            Self::RealMysql {
+                pool, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!("Connection is in read-only mode"));
+                }
                 let mut conn = pool.get_conn().await?;
                 conn.query_drop(sql).await?;
                 Ok(())
@@ -2183,7 +2649,12 @@ impl ActiveSession {
                 }
                 Ok(())
             }
-            Self::RealMysql { pool, .. } => {
+            Self::RealMysql {
+                pool, read_only, ..
+            } => {
+                if *read_only {
+                    return Err(anyhow!("Connection is in read-only mode"));
+                }
                 let mut conn = pool.get_conn().await?;
                 for stmt in stmts {
                     conn.query_drop(stmt).await?;
@@ -2195,8 +2666,88 @@ impl ActiveSession {
     }
 }
 
+pub(crate) fn strip_leading_explain(sql: &str) -> String {
+    let mut s = sql.trim();
+    let Some(first) = s.split_whitespace().next() else {
+        return s.to_string();
+    };
+    if !first.eq_ignore_ascii_case("EXPLAIN") {
+        return s.to_string();
+    }
+    s = s[first.len()..].trim_start();
+    // Handle PostgreSQL parenthesized options: EXPLAIN (ANALYZE, FORMAT JSON) ...
+    if s.starts_with('(') {
+        let mut depth = 0usize;
+        let mut end = None;
+        for (idx, ch) in s.char_indices() {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(idx + ch.len_utf8());
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = end {
+            return s[pos..].trim_start().to_string();
+        }
+        return s.to_string();
+    }
+    // Handle MySQL/MariaDB/SQLite modifiers: ANALYZE, EXTENDED, PARTITIONS, QUERY PLAN, FORMAT=...
+    while let Some(tok) = s.split_whitespace().next() {
+        let upper = tok.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "ANALYZE" | "EXTENDED" | "PARTITIONS" | "VERBOSE" | "COSTS"
+        ) {
+            s = s[tok.len()..].trim_start();
+        } else if upper == "QUERY" {
+            let after_query = s[tok.len()..].trim_start();
+            if let Some(next_tok) = after_query.split_whitespace().next()
+                && next_tok.eq_ignore_ascii_case("PLAN")
+            {
+                s = after_query[next_tok.len()..].trim_start();
+                continue;
+            }
+            break;
+        } else if upper == "FORMAT" {
+            let after_fmt = s[tok.len()..].trim_start();
+            if let Some(rest) = after_fmt.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let val_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                s = rest[val_end..].trim_start();
+                continue;
+            }
+            break;
+        } else if upper.starts_with("FORMAT=") {
+            s = s[tok.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        sql.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn escape_sql_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            '\0' => out.push_str("\\0"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\x1a' => out.push_str("\\Z"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 pub fn build_create_user_sql(user: &str, host: &str, password: &str, auth_plugin: &str) -> String {
@@ -2337,13 +2888,31 @@ pub fn generate_routine_call_sql(
     for (idx, p) in params.iter().enumerate() {
         let mode = p.mode.to_ascii_uppercase();
         if mode == "OUT" || mode == "INOUT" {
-            let var_name = format!("@{}", p.name.trim_start_matches('@'));
+            let clean_name: String = p
+                .name
+                .trim_start_matches('@')
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let clean_name = if clean_name.is_empty() {
+                format!("out_{}", idx + 1)
+            } else {
+                clean_name
+            };
+            let var_name = format!("@{clean_name}");
+            let alias = p.name.trim_start_matches('@').to_string();
             if mode == "INOUT" {
                 let val = inputs.get(idx).map(|s| s.trim()).unwrap_or("NULL");
                 let formatted = if val.is_empty() { "NULL" } else { val };
-                out_vars.push((var_name.clone(), Some(formatted.to_string())));
+                out_vars.push((var_name.clone(), alias, Some(formatted.to_string())));
             } else {
-                out_vars.push((var_name.clone(), None));
+                out_vars.push((var_name.clone(), alias, None));
             }
             call_args.push(var_name);
         } else {
@@ -2357,7 +2926,7 @@ pub fn generate_routine_call_sql(
     }
 
     let mut lines = Vec::new();
-    for (var, init) in &out_vars {
+    for (var, _, init) in &out_vars {
         if let Some(v) = init {
             lines.push(format!("SET {var} = {v};"));
         }
@@ -2370,7 +2939,12 @@ pub fn generate_routine_call_sql(
     if !out_vars.is_empty() {
         let selects: Vec<String> = out_vars
             .iter()
-            .map(|(v, _)| format!("{v} AS `{}`", v.trim_start_matches('@')))
+            .map(|(v, alias, _)| {
+                format!(
+                    "{v} AS {}",
+                    crate::dialect::Dialect::MySql.quote_ident(alias)
+                )
+            })
             .collect();
         lines.push(format!("SELECT {};", selects.join(", ")));
     }
@@ -2468,60 +3042,277 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-/// Detects if a SELECT query targets a single table and includes its primary key column so inline editing works safely.
+fn strip_sql_comments_and_strings(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comments: -- or #
+        if (b == b'-' && bytes.get(i + 1) == Some(&b'-')) || b == b'#' {
+            out.push(' ');
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Single-quoted string literal
+        if b == b'\'' {
+            out.push_str(" '' ");
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = sql[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Tokenizes stripped SQL into identifiers (keeping backtick/double-quoted segments intact), words, and single-char punctuation `(`, `)`, `,`, `;`, `.`.
+fn tokenize_simple_sql(clean: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = clean.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(c, '(' | ')' | ',' | ';' | '.') {
+            tokens.push(c.to_string());
+            i += 1;
+            continue;
+        }
+        if c == '`' || c == '"' {
+            let quote = c;
+            let mut s = String::new();
+            s.push(quote);
+            i += 1;
+            while i < chars.len() {
+                s.push(chars[i]);
+                if chars[i] == quote {
+                    if chars.get(i + 1) == Some(&quote) {
+                        s.push(quote);
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(s);
+            continue;
+        }
+        let mut s = String::new();
+        while i < chars.len()
+            && !chars[i].is_whitespace()
+            && !matches!(chars[i], '(' | ')' | ',' | ';' | '.' | '`' | '"')
+        {
+            s.push(chars[i]);
+            i += 1;
+        }
+        if !s.is_empty() {
+            tokens.push(s);
+        }
+    }
+    tokens
+}
+
+fn unquote_ident_token(tok: &str) -> String {
+    if tok.len() >= 2 && tok.starts_with('`') && tok.ends_with('`') {
+        tok[1..tok.len() - 1].replace("``", "`")
+    } else if tok.len() >= 2 && tok.starts_with('"') && tok.ends_with('"') {
+        tok[1..tok.len() - 1].replace("\"\"", "\"")
+    } else {
+        tok.to_string()
+    }
+}
+
+/// Detects if a SELECT query targets a single base table and includes its sole primary key column so inline editing works safely.
 pub fn detect_editable_table_and_pk(
     sql: &str,
     result_columns: &[String],
     schema: Option<&DatabaseSchema>,
 ) -> (Option<String>, Option<String>) {
-    let upper = sql.to_uppercase();
-    if !upper.trim_start().starts_with("SELECT")
-        || upper.contains(" JOIN ")
-        || upper.contains(" GROUP BY ")
-        || upper.contains(" UNION ")
-    {
-        return (None, None);
-    }
-
-    let tokens: Vec<&str> = sql.split_whitespace().collect();
-    let mut from_table: Option<String> = None;
-    for window in tokens.windows(2) {
-        if window[0].eq_ignore_ascii_case("FROM") {
-            let raw = window[1]
-                .trim_matches(|c: char| c == '`' || c == ';' || c == ',')
-                .split('.')
-                .next_back()
-                .unwrap_or("");
-            if !raw.is_empty() {
-                from_table = Some(raw.to_string());
-            }
-            break;
-        }
-    }
-
-    let Some(table_name) = from_table else {
+    let Some(db_schema) = schema else {
         return (None, None);
     };
 
-    if let Some(db_schema) = schema
-        && let Some(t_schema) = db_schema
+    let clean = strip_sql_comments_and_strings(sql);
+    let tokens = tokenize_simple_sql(&clean);
+    if tokens.is_empty() || !tokens[0].eq_ignore_ascii_case("SELECT") {
+        return (None, None);
+    }
+
+    // Reject multi-table / set / grouping / deduplication queries at top level.
+    let mut depth = 0usize;
+    let mut from_idx: Option<usize> = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            ";" if depth == 0 && idx + 1 < tokens.len() => return (None, None),
+            _ if depth == 0 => {
+                let u = tok.to_ascii_uppercase();
+                if matches!(
+                    u.as_str(),
+                    "JOIN"
+                        | "UNION"
+                        | "INTERSECT"
+                        | "EXCEPT"
+                        | "DISTINCT"
+                        | "DISTINCTROW"
+                        | "HAVING"
+                ) {
+                    return (None, None);
+                }
+                if u == "GROUP"
+                    && tokens
+                        .get(idx + 1)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("BY"))
+                {
+                    return (None, None);
+                }
+                if u == "FROM" && from_idx.is_none() {
+                    from_idx = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(fi) = from_idx else {
+        return (None, None);
+    };
+    let Some(first_after_from) = tokens.get(fi + 1) else {
+        return (None, None);
+    };
+    if matches!(first_after_from.as_str(), "(" | "," | ";") {
+        return (None, None);
+    }
+
+    // Parse optional `db.table` or `schema.table` (already split on `.`).
+    let (qualifier, table_tok, mut next_idx) = if tokens.get(fi + 2).is_some_and(|t| t == ".") {
+        let Some(tbl) = tokens.get(fi + 3) else {
+            return (None, None);
+        };
+        if matches!(tbl.as_str(), "(" | "," | ";" | ".") {
+            return (None, None);
+        }
+        (
+            Some(unquote_ident_token(first_after_from)),
+            tbl.as_str(),
+            fi + 4,
+        )
+    } else {
+        (None, first_after_from.as_str(), fi + 2)
+    };
+
+    // Reject comma joins (`FROM a, b`, `FROM a alias, b`, `FROM a AS alias, b`).
+    if let Some(after) = tokens.get(next_idx) {
+        if after == "," {
+            return (None, None);
+        }
+        let u = after.to_ascii_uppercase();
+        if u == "AS" {
+            next_idx += 2;
+        } else if !matches!(
+            u.as_str(),
+            "WHERE" | "ORDER" | "LIMIT" | "OFFSET" | "FOR" | "LOCK" | "INTO" | ";" | ")"
+        ) {
+            next_idx += 1;
+        }
+        if tokens.get(next_idx).is_some_and(|t| t == ",") {
+            return (None, None);
+        }
+    }
+
+    let table_name = unquote_ident_token(table_tok);
+    if table_name.is_empty() {
+        return (None, None);
+    }
+
+    let t_schema = if let Some(qual) = qualifier {
+        let qualified_name = format!("{qual}.{table_name}");
+        db_schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&qualified_name))
+            .or_else(|| {
+                if qual.eq_ignore_ascii_case(&db_schema.name)
+                    || qual.eq_ignore_ascii_case("public")
+                    || qual.eq_ignore_ascii_case("main")
+                {
+                    db_schema
+                        .tables
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(&table_name))
+                } else {
+                    None
+                }
+            })
+    } else {
+        db_schema
             .tables
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(&table_name))
-        && let Some(pk_col) = t_schema.columns.iter().find(|c| c.is_primary_key)
-        && result_columns
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&pk_col.name))
+    };
+
+    let Some(t_schema) = t_schema else {
+        // Reject views, cross-database references, and unknown tables.
+        return (None, None);
+    };
+
+    if t_schema.table_type.to_ascii_uppercase().contains("VIEW") {
+        return (None, None);
+    }
+
+    let pk_cols: Vec<_> = t_schema
+        .columns
+        .iter()
+        .filter(|c| c.is_primary_key)
+        .collect();
+    if pk_cols.len() != 1 {
+        return (None, None);
+    }
+
+    let pk_name = &pk_cols[0].name;
+    if result_columns
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(pk_name))
     {
-        return (Some(t_schema.name.clone()), Some(pk_col.name.clone()));
+        (Some(t_schema.name.clone()), Some(pk_name.clone()))
+    } else {
+        (None, None)
     }
-
-    // Fallback if schema wasn't loaded yet and `id` column is present
-    if result_columns.iter().any(|c| c.eq_ignore_ascii_case("id")) {
-        return (Some(table_name), Some("id".to_string()));
-    }
-
-    (None, None)
 }
 
 #[cfg(test)]
@@ -2670,5 +3461,62 @@ mod tests {
 
         let other_err = anyhow!("Syntax error near SELECT");
         assert!(!is_connection_error(&other_err));
+    }
+
+    #[test]
+    fn test_regression_editable_table_strip_explain_and_escape() {
+        let schema = crate::demo::build_demo_schema("ecommerce_prod");
+        let cols = vec!["id".to_string(), "email".to_string()];
+
+        assert_eq!(
+            detect_editable_table_and_pk(
+                "SELECT id, email FROM `ecommerce_prod`.`users`",
+                &cols,
+                Some(&schema)
+            ),
+            (Some("users".to_string()), Some("id".to_string()))
+        );
+        assert_eq!(
+            detect_editable_table_and_pk(
+                "SELECT u.id, u.email FROM users u JOIN orders o ON o.user_id = u.id",
+                &cols,
+                Some(&schema)
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            detect_editable_table_and_pk(
+                "SELECT id, COUNT(*) AS email FROM users GROUP BY id",
+                &cols,
+                Some(&schema)
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            detect_editable_table_and_pk(
+                "SELECT id, email FROM (SELECT id, email FROM users) sub",
+                &cols,
+                Some(&schema)
+            ),
+            (None, None)
+        );
+
+        assert_eq!(
+            strip_leading_explain("EXPLAIN SELECT * FROM users"),
+            "SELECT * FROM users"
+        );
+        assert_eq!(
+            strip_leading_explain("EXPLAIN FORMAT=JSON SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            strip_leading_explain("EXPLAIN (ANALYZE, BUFFERS) SELECT 1"),
+            "SELECT 1"
+        );
+
+        assert_eq!(
+            escape_sql_str("a\0b\rc\nd\x1ae'f\\g"),
+            "a\\0b\\rc\\nd\\Ze''f\\\\g"
+        );
     }
 }

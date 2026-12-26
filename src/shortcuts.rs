@@ -111,7 +111,11 @@ impl Shortcut {
     pub fn format(self) -> String {
         let mut parts = Vec::new();
         if self.modifiers.ctrl || self.modifiers.command {
-            parts.push("Ctrl");
+            parts.push(if cfg!(target_os = "macos") {
+                "Cmd"
+            } else {
+                "Ctrl"
+            });
         }
         if self.modifiers.shift {
             parts.push("Shift");
@@ -124,9 +128,22 @@ impl Shortcut {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Handle trailing literal "+" such as "Ctrl++" or "+"
+        let (mod_part, forced_plus) = if trimmed == "+" {
+            ("", true)
+        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            (prefix, true)
+        } else {
+            (trimmed, false)
+        };
+
         let mut mods = Modifiers::NONE;
-        let mut key = None;
-        for raw in s.split('+') {
+        let mut key = if forced_plus { Some(Key::Plus) } else { None };
+        for raw in mod_part.split('+') {
             let part = raw.trim();
             if part.is_empty() {
                 continue;
@@ -135,7 +152,9 @@ impl Shortcut {
                 "ctrl" | "control" | "cmd" | "command" => mods.ctrl = true,
                 "shift" => mods.shift = true,
                 "alt" | "option" => mods.alt = true,
-                other => key = str_to_key(other),
+                other => {
+                    key = str_to_key(other);
+                }
             }
         }
         key.map(|k| Self::new(mods, k))
@@ -361,16 +380,20 @@ impl Keymap {
             )
         });
         if matched {
-            i.events.retain(|ev| {
-                !matches!(
-                    ev,
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if *key == sc.key && sc.matches_modifiers(*modifiers)
-                )
+            let consume_text_char =
+                !(sc.modifiers.ctrl || sc.modifiers.command || sc.modifiers.alt)
+                    && key_to_str(sc.key).len() == 1
+                    && key_to_str(sc.key) != "?";
+            let target_lower = key_to_str(sc.key).to_ascii_lowercase();
+            i.events.retain(|ev| match ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => !(*key == sc.key && sc.matches_modifiers(*modifiers)),
+                egui::Event::Text(t) if consume_text_char => !t.eq_ignore_ascii_case(&target_lower),
+                _ => true,
             });
             true
         } else {
@@ -392,6 +415,33 @@ pub fn capture_shortcut_from_input(i: &egui::InputState) -> Option<Shortcut> {
             mods.ctrl = modifiers.ctrl || modifiers.command;
             mods.shift = modifiers.shift;
             mods.alt = modifiers.alt;
+            // Always allow Escape to cancel rebinding
+            if *key == Key::Escape && mods == Modifiers::NONE {
+                return Some(Shortcut::new(mods, *key));
+            }
+            // Reject unsupported keys that map to "?"
+            if key_to_str(*key) == "?" {
+                continue;
+            }
+            let is_function_or_nav = matches!(
+                key,
+                Key::F1
+                    | Key::F2
+                    | Key::F3
+                    | Key::F4
+                    | Key::F5
+                    | Key::F6
+                    | Key::F7
+                    | Key::F8
+                    | Key::F9
+                    | Key::F10
+                    | Key::F11
+                    | Key::F12
+            );
+            // Require Ctrl/Alt for printable/regular keys so typing isn't broken by accidental binds
+            if !mods.ctrl && !mods.alt && !is_function_or_nav {
+                continue;
+            }
             return Some(Shortcut::new(mods, *key));
         }
     }
@@ -437,5 +487,14 @@ mod tests {
         );
         km.reset_to_defaults();
         assert!(km.to_overrides().is_empty());
+    }
+
+    #[test]
+    fn test_ctrl_plus_parse_roundtrip() {
+        let parsed = Shortcut::parse("Ctrl++").expect("should parse Ctrl++");
+        assert_eq!(parsed.key, Key::Plus);
+        assert!(parsed.modifiers.ctrl);
+        let formatted = parsed.format();
+        assert_eq!(Shortcut::parse(&formatted), Some(parsed));
     }
 }

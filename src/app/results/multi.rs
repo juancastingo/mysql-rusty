@@ -1,8 +1,13 @@
 use super::super::*;
 
 impl MysqlRustyApp {
-    pub(crate) fn render_multi_results_split_view(ui: &mut Ui, tab: &mut QueryTab) {
+    pub(crate) fn render_multi_results_split_view(
+        ui: &mut Ui,
+        tab: &mut QueryTab,
+        pal: &crate::theme::Palette,
+    ) {
         let mut focus_idx: Option<usize> = None;
+        let tab_id = tab.id.clone();
         let results_snapshot = tab.multi_results.clone();
         let layout = tab.multi_result_layout;
         let default_height = match layout {
@@ -12,7 +17,7 @@ impl MysqlRustyApp {
         };
 
         egui::ScrollArea::vertical()
-            .id_salt("multi_results_split_scroll")
+            .id_salt(("multi_results_split_scroll", &tab_id))
             .auto_shrink([false, false])
             .show(ui, |ui| match layout {
                 MultiResultLayout::Stacked => {
@@ -22,9 +27,9 @@ impl MysqlRustyApp {
                             .entry(idx)
                             .or_insert(default_height);
                         let collapsed = tab.multi_result_collapsed.entry(idx).or_insert(false);
-                        if let Some(f) =
-                            Self::render_compact_result_card(ui, idx, res, height, collapsed)
-                        {
+                        if let Some(f) = Self::render_compact_result_card(
+                            ui, &tab_id, idx, res, height, collapsed, pal,
+                        ) {
                             focus_idx = Some(f);
                         }
                         ui.add_space(6.0);
@@ -55,7 +60,7 @@ impl MysqlRustyApp {
                                 let collapsed =
                                     tab.multi_result_collapsed.entry(idx).or_insert(false);
                                 if let Some(f) = Self::render_compact_result_card(
-                                    col_ui, idx, res, height, collapsed,
+                                    col_ui, &tab_id, idx, res, height, collapsed, pal,
                                 ) {
                                     focus_idx = Some(f);
                                 }
@@ -72,24 +77,21 @@ impl MysqlRustyApp {
         {
             tab.active_result_idx = idx;
             tab.last_result = Some(res);
-            tab.current_page = 0;
-            tab.sort_column = None;
+            tab.reset_result_ui_state();
             tab.multi_result_layout = MultiResultLayout::Tabs;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_compact_result_card(
         ui: &mut Ui,
+        tab_id: &str,
         idx: usize,
         res: &QueryResult,
         max_table_height: &mut f32,
         collapsed: &mut bool,
+        pal: &crate::theme::Palette,
     ) -> Option<usize> {
-        let pal = if ui.visuals().dark_mode {
-            crate::theme::dark_palette()
-        } else {
-            crate::theme::light_palette()
-        };
         let mut focus_clicked = false;
         let frame = egui::Frame::group(ui.style())
             .fill(pal.card_bg)
@@ -99,7 +101,7 @@ impl MysqlRustyApp {
 
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let toggle_icon = if *collapsed { "▸" } else { "▾" };
                 if ui
                     .small_button(toggle_icon)
@@ -194,16 +196,19 @@ impl MysqlRustyApp {
             let num_cols = res.columns.len();
             let col_width = (ui.available_width() / num_cols.max(1) as f32).clamp(90.0, 220.0);
 
-            ui.push_id(("multi_res_card", idx), |ui| {
+            ui.push_id(("multi_res_card", tab_id, idx), |ui| {
                 egui::ScrollArea::horizontal()
-                    .id_salt(("multi_res_hscroll", idx))
+                    .id_salt(("multi_res_hscroll", tab_id, idx))
                     .show(ui, |ui| {
                         let table = TableBuilder::new(ui)
                             .striped(true)
                             .resizable(true)
                             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                             .max_scroll_height(*max_table_height)
-                            .columns(Column::initial(col_width).at_least(60.0), num_cols);
+                            .columns(
+                                Column::initial(col_width).at_least(60.0).clip(true),
+                                num_cols,
+                            );
 
                         table
                             .header(22.0, |mut header| {
@@ -267,9 +272,9 @@ impl MysqlRustyApp {
             );
             let line_color = if handle_resp.hovered() || handle_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                Color32::from_rgb(56, 189, 248)
+                pal.accent
             } else {
-                Color32::from_rgb(51, 65, 85)
+                pal.card_border
             };
             let center_y = handle_rect.center().y;
             let bar_half_w = 24.0_f32.min(handle_rect.width() * 0.25);

@@ -5,7 +5,9 @@ impl MysqlRustyApp {
         if !self.show_data_diff_modal {
             return;
         }
+        let pal = self.effective_palette(ctx);
         let mut open = self.show_data_diff_modal;
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut run_diff = false;
         let mut run_batch_diff = false;
         let mut load_src_tables = false;
@@ -14,15 +16,18 @@ impl MysqlRustyApp {
         let mut trigger_sync_confirm: Option<(String, Option<String>, bool)> = None;
         let servers = self.diff_server_options();
 
-        egui::Window::new("Data Diff (Row Comparison)")
-            .open(&mut open)
+        let mut window = egui::Window::new("Data Diff (Row Comparison)")
+            .id(egui::Id::unique("data_diff_modal_window"))
             .collapsible(false)
             .resizable(true)
             .min_width(540.0)
             .min_height(340.0)
             .default_width(860.0)
-            .default_height(600.0)
-            .show(ctx, |ui| {
+            .default_height(600.0);
+        if !self.data_diff_loading {
+            window = window.open(&mut open);
+        }
+        window.show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Mode:").strong());
                     ui.selectable_value(&mut self.data_diff_batch_mode, false, "Single Table");
@@ -84,10 +89,10 @@ impl MysqlRustyApp {
                             .and_then(|(idx, _)| *idx);
 
                         if let Some(s_idx) = src_match {
-                            self.data_diff_source_ws_idx = Some(s_idx);
+                            self.data_diff_source_ws_id = Some(s_idx);
                         }
                         if let Some(t_idx) = tgt_match {
-                            self.data_diff_target_ws_idx = Some(t_idx);
+                            self.data_diff_target_ws_id = Some(t_idx);
                         }
 
                         if (!self.open_workspaces.is_empty()
@@ -109,7 +114,7 @@ impl MysqlRustyApp {
 
                     if let Some(sel_id) = self.data_diff_selected_preset_id.clone()
                         && ui
-                            .small_button("🗑")
+                            .small_button("Delete")
                             .on_hover_text("Delete selected sync preset")
                             .clicked()
                     {
@@ -125,12 +130,12 @@ impl MysqlRustyApp {
                             .hint_text("Preset name..."),
                     );
                     if ui
-                        .small_button("💾 Save Sync")
+                        .small_button("Save Sync")
                         .on_hover_text("Save current Source, Target, and table selection")
                         .clicked()
                     {
-                        let src_srv = self.diff_server_label(self.data_diff_source_ws_idx);
-                        let tgt_srv = self.diff_server_label(self.data_diff_target_ws_idx);
+                        let src_srv = self.diff_server_label(self.data_diff_source_ws_id);
+                        let tgt_srv = self.diff_server_label(self.data_diff_target_ws_id);
                         let name = if self.data_diff_preset_name.trim().is_empty() {
                             format!(
                                 "{}/{} -> {}/{}",
@@ -173,7 +178,7 @@ impl MysqlRustyApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Source:");
                     if servers.len() > 1 {
-                        let src_srv_label = self.diff_server_label(self.data_diff_source_ws_idx);
+                        let src_srv_label = self.diff_server_label(self.data_diff_source_ws_id);
                         egui::ComboBox::from_id_salt("dd_src_srv")
                             .selected_text(src_srv_label)
                             .width(120.0)
@@ -181,7 +186,7 @@ impl MysqlRustyApp {
                                 for (idx, title) in &servers {
                                     if ui
                                         .selectable_value(
-                                            &mut self.data_diff_source_ws_idx,
+                                            &mut self.data_diff_source_ws_id,
                                             *idx,
                                             title,
                                         )
@@ -193,7 +198,7 @@ impl MysqlRustyApp {
                                 }
                             });
                     }
-                    let src_dbs = self.diff_server_databases(self.data_diff_source_ws_idx);
+                    let src_dbs = self.diff_server_databases(self.data_diff_source_ws_id);
                     egui::ComboBox::from_id_salt("dd_src_db")
                         .selected_text(&self.data_diff_source_db)
                         .width(120.0)
@@ -212,7 +217,7 @@ impl MysqlRustyApp {
 
                     ui.label("Target:");
                     if servers.len() > 1 {
-                        let tgt_srv_label = self.diff_server_label(self.data_diff_target_ws_idx);
+                        let tgt_srv_label = self.diff_server_label(self.data_diff_target_ws_id);
                         egui::ComboBox::from_id_salt("dd_tgt_srv")
                             .selected_text(tgt_srv_label)
                             .width(120.0)
@@ -220,7 +225,7 @@ impl MysqlRustyApp {
                                 for (idx, title) in &servers {
                                     if ui
                                         .selectable_value(
-                                            &mut self.data_diff_target_ws_idx,
+                                            &mut self.data_diff_target_ws_id,
                                             *idx,
                                             title,
                                         )
@@ -232,7 +237,7 @@ impl MysqlRustyApp {
                                 }
                             });
                     }
-                    let tgt_dbs = self.diff_server_databases(self.data_diff_target_ws_idx);
+                    let tgt_dbs = self.diff_server_databases(self.data_diff_target_ws_id);
                     egui::ComboBox::from_id_salt("dd_tgt_db")
                         .selected_text(&self.data_diff_target_db)
                         .width(120.0)
@@ -279,13 +284,13 @@ impl MysqlRustyApp {
 
                 if self.data_diff_batch_mode {
                     if let Some(src_schema) = self
-                        .diff_server_schema(self.data_diff_source_ws_idx, &self.data_diff_source_db)
+                        .diff_server_schema(self.data_diff_source_ws_id, &self.data_diff_source_db)
                         .cloned()
                     {
                         let mut table_names: Vec<String> =
                             src_schema.tables.iter().map(|t| t.name.clone()).collect();
                         if let Some(tgt_schema) = self.diff_server_schema(
-                            self.data_diff_target_ws_idx,
+                            self.data_diff_target_ws_id,
                             &self.data_diff_target_db,
                         ) {
                             for t in &tgt_schema.tables {
@@ -304,6 +309,7 @@ impl MysqlRustyApp {
                             "Tables to Compare ({selected_count}/{} selected)",
                             table_names.len()
                         ))
+                        .id_salt("dd_tables_to_compare")
                         .default_open(self.data_diff_batch_results.is_empty())
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -399,7 +405,7 @@ impl MysqlRustyApp {
                             .collect::<Vec<_>>()
                             .join("\n");
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let total = self.data_diff_batch_results.len();
                             let with_diff = self
                                 .data_diff_batch_results
@@ -419,20 +425,12 @@ impl MysqlRustyApp {
                                     "Compared {total} table(s) · {with_diff} with differences"
                                 ))
                                 .strong()
-                                .color(Color32::from_rgb(56, 189, 248)),
+                                .color(pal.accent_text),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !all_sync_sql.trim().is_empty() {
                                     if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("⚡ Apply All Sync to Target...")
-                                                    .small()
-                                                    .color(Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(Color32::from_rgb(180, 83, 9)),
-                                        )
+                                        .add(pal.danger_button("Apply All Sync to Target..."))
                                         .clicked()
                                     {
                                         let scope = format!(
@@ -498,7 +496,7 @@ impl MysqlRustyApp {
                                         "No data".to_string()
                                     };
                                     let row_color = if entry.error.is_some() {
-                                        Color32::from_rgb(248, 113, 113)
+                                        pal.danger
                                     } else if entry.schema_has_diff
                                         || entry.report.as_ref().is_some_and(|r| {
                                             r.modified_count > 0
@@ -506,9 +504,9 @@ impl MysqlRustyApp {
                                                 || r.right_only_count > 0
                                         })
                                     {
-                                        Color32::from_rgb(250, 204, 21)
+                                        pal.warning
                                     } else {
-                                        Color32::from_rgb(52, 211, 153)
+                                        pal.success
                                     };
                                     let label = format!(
                                         "{}  |  Schema: {}  |  Data: {}",
@@ -556,15 +554,15 @@ impl MysqlRustyApp {
                                     .small()
                                     .strong(),
                                 );
-                                let mut preview_buf = preview;
                                 let preview_h = (ui.available_height() - 8.0).max(100.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("dd_batch_preview_scroll")
                                     .auto_shrink([false, false])
                                     .max_height(preview_h)
                                     .show(ui, |ui| {
+                                        let mut preview_view = preview.as_str();
                                         ui.add(
-                                            egui::TextEdit::multiline(&mut preview_buf)
+                                            egui::TextEdit::multiline(&mut preview_view)
                                                 .font(egui::TextStyle::Monospace)
                                                 .desired_width(f32::INFINITY),
                                         );
@@ -573,7 +571,7 @@ impl MysqlRustyApp {
                         }
                     }
                 } else if let Some(report) = &self.data_diff_report {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!(
                                 "Same: {} | Modified: {} | Only in Source: {} | Only in Target: {}",
@@ -583,20 +581,12 @@ impl MysqlRustyApp {
                                 report.right_only_count
                             ))
                             .strong()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                            .color(pal.accent_text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.data_diff_sync_sql.trim().is_empty()
                                 && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("⚡ Apply Sync to Target...")
-                                                .small()
-                                                .color(Color32::WHITE)
-                                                .strong(),
-                                        )
-                                        .fill(Color32::from_rgb(180, 83, 9)),
-                                    )
+                                    .add(pal.danger_button("Apply Sync to Target..."))
                                     .clicked()
                             {
                                 let scope = format!(
@@ -631,16 +621,10 @@ impl MysqlRustyApp {
                                     continue;
                                 }
                                 let (badge, color) = match entry.status {
-                                    RowDiffStatus::OnlyInLeft => {
-                                        ("+ SOURCE ONLY", Color32::from_rgb(52, 211, 153))
-                                    }
-                                    RowDiffStatus::OnlyInRight => {
-                                        ("- TARGET ONLY", Color32::from_rgb(248, 113, 113))
-                                    }
-                                    RowDiffStatus::Modified => {
-                                        ("~ MODIFIED", Color32::from_rgb(250, 204, 21))
-                                    }
-                                    RowDiffStatus::Same => ("SAME", Color32::GRAY),
+                                    RowDiffStatus::OnlyInLeft => ("+ SOURCE ONLY", pal.success),
+                                    RowDiffStatus::OnlyInRight => ("- TARGET ONLY", pal.danger),
+                                    RowDiffStatus::Modified => ("~ MODIFIED", pal.warning),
+                                    RowDiffStatus::Same => ("SAME", pal.muted_text),
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(badge).small().strong().color(color));
@@ -669,8 +653,9 @@ impl MysqlRustyApp {
                         .auto_shrink([false, false])
                         .max_height(sql_h)
                         .show(ui, |ui| {
+                            let mut sql_view = self.data_diff_sync_sql.as_str();
                             ui.add(
-                                egui::TextEdit::multiline(&mut self.data_diff_sync_sql)
+                                egui::TextEdit::multiline(&mut sql_view)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(f32::INFINITY),
                             );
@@ -687,10 +672,12 @@ impl MysqlRustyApp {
                 }
             });
 
-        self.show_data_diff_modal = open;
+        if !self.data_diff_loading {
+            self.show_data_diff_modal = open && !esc_pressed;
+        }
 
         if load_src_tables && !self.data_diff_source_db.is_empty() {
-            let ws_idx = self.data_diff_source_ws_idx;
+            let ws_idx = self.data_diff_source_ws_id;
             let db = self.data_diff_source_db.clone();
             self.spawn_load_workspace_schema(ws_idx, db);
         }
@@ -711,9 +698,9 @@ impl MysqlRustyApp {
         }
 
         if let Some((sql, scope, reload_schema)) = trigger_sync_confirm {
-            let src_ws = self.data_diff_source_ws_idx;
+            let src_ws = self.data_diff_source_ws_id;
             let src_db = self.data_diff_source_db.clone();
-            let tgt_ws = self.data_diff_target_ws_idx;
+            let tgt_ws = self.data_diff_target_ws_id;
             let tgt_db = self.data_diff_target_db.clone();
             self.open_db_sync_confirm(
                 "Confirm Data & Schema Sync",
@@ -731,8 +718,8 @@ impl MysqlRustyApp {
             && !self.data_diff_source_table.trim().is_empty()
             && !self.data_diff_target_table.trim().is_empty()
             && let (Some(src_session), Some(tgt_session)) = (
-                self.diff_server_session(self.data_diff_source_ws_idx),
-                self.diff_server_session(self.data_diff_target_ws_idx),
+                self.diff_server_session(self.data_diff_source_ws_id),
+                self.diff_server_session(self.data_diff_target_ws_id),
             )
         {
             self.data_diff_loading = true;
@@ -743,8 +730,10 @@ impl MysqlRustyApp {
             let key_col = self.data_diff_key_col;
             let tx = self.tx.clone();
             self.rt.spawn(async move {
-                let sql_l = format!("SELECT * FROM `{src_db}`.`{src_tbl}` ORDER BY 1 LIMIT 2000;");
-                let sql_r = format!("SELECT * FROM `{tgt_db}`.`{tgt_tbl}` ORDER BY 1 LIMIT 2000;");
+                let src_ref = src_session.dialect().quote_qualified(&src_db, &src_tbl);
+                let tgt_ref = tgt_session.dialect().quote_qualified(&tgt_db, &tgt_tbl);
+                let sql_l = format!("SELECT * FROM {src_ref} ORDER BY 1 LIMIT 2000;");
+                let sql_r = format!("SELECT * FROM {tgt_ref} ORDER BY 1 LIMIT 2000;");
                 let (left_res, right_res) = tokio::join!(
                     src_session.execute_query(&src_db, &sql_l, None, None),
                     tgt_session.execute_query(&tgt_db, &sql_r, None, None),
@@ -761,8 +750,8 @@ impl MysqlRustyApp {
             && !self.data_diff_source_db.trim().is_empty()
             && !self.data_diff_target_db.trim().is_empty()
             && let (Some(src_session), Some(tgt_session)) = (
-                self.diff_server_session(self.data_diff_source_ws_idx),
-                self.diff_server_session(self.data_diff_target_ws_idx),
+                self.diff_server_session(self.data_diff_source_ws_id),
+                self.diff_server_session(self.data_diff_target_ws_id),
             )
         {
             self.data_diff_loading = true;
@@ -771,16 +760,18 @@ impl MysqlRustyApp {
             let src_db = self.data_diff_source_db.clone();
             let tgt_db = self.data_diff_target_db.clone();
             let cached_src_schema = self
-                .diff_server_schema(self.data_diff_source_ws_idx, &src_db)
+                .diff_server_schema(self.data_diff_source_ws_id, &src_db)
                 .cloned();
             let cached_tgt_schema = self
-                .diff_server_schema(self.data_diff_target_ws_idx, &tgt_db)
+                .diff_server_schema(self.data_diff_target_ws_id, &tgt_db)
                 .cloned();
             let excluded = self.data_diff_excluded_tables.clone();
             let key_col = self.data_diff_key_col;
             let tx = self.tx.clone();
 
             self.rt.spawn(async move {
+                let src_dialect = src_session.dialect();
+                let tgt_dialect = tgt_session.dialect();
                 let src_schema = match cached_src_schema {
                     Some(s) => Ok(s),
                     None => src_session
@@ -817,8 +808,12 @@ impl MysqlRustyApp {
                 for tbl in table_names {
                     let mut one_set = std::collections::HashSet::new();
                     one_set.insert(tbl.clone());
-                    let s_diff =
-                        crate::schema_diff::diff_schemas_filtered(&src_s, &tgt_s, Some(&one_set));
+                    let s_diff = crate::schema_diff::diff_schemas_with_dialect(
+                        &src_s,
+                        &tgt_s,
+                        Some(&one_set),
+                        tgt_dialect,
+                    );
                     let in_src = src_s.tables.iter().any(|t| t.name == tbl);
                     let in_tgt = tgt_s.tables.iter().any(|t| t.name == tbl);
                     let schema_has_diff =
@@ -872,24 +867,34 @@ impl MysqlRustyApp {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let order_by = tbl_meta
-                        .map(|t| {
-                            let pk_names: Vec<String> = pk_indices
-                                .iter()
-                                .filter_map(|&i| t.columns.get(i).map(|c| format!("`{}`", c.name)))
-                                .collect();
-                            if pk_names.is_empty() {
-                                "1".to_string()
-                            } else {
-                                pk_names.join(", ")
-                            }
-                        })
-                        .unwrap_or_else(|| "1".to_string());
+                    let order_by_for = |dialect: crate::dialect::Dialect| {
+                        tbl_meta
+                            .map(|t| {
+                                let pk_names: Vec<String> = pk_indices
+                                    .iter()
+                                    .filter_map(|&i| {
+                                        t.columns.get(i).map(|c| dialect.quote_ident(&c.name))
+                                    })
+                                    .collect();
+                                if pk_names.is_empty() {
+                                    "1".to_string()
+                                } else {
+                                    pk_names.join(", ")
+                                }
+                            })
+                            .unwrap_or_else(|| "1".to_string())
+                    };
 
-                    let sql_l =
-                        format!("SELECT * FROM `{src_db}`.`{tbl}` ORDER BY {order_by} LIMIT 2000;");
-                    let sql_r =
-                        format!("SELECT * FROM `{tgt_db}`.`{tbl}` ORDER BY {order_by} LIMIT 2000;");
+                    let sql_l = format!(
+                        "SELECT * FROM {} ORDER BY {} LIMIT 2000;",
+                        src_dialect.quote_qualified(&src_db, &tbl),
+                        order_by_for(src_dialect)
+                    );
+                    let sql_r = format!(
+                        "SELECT * FROM {} ORDER BY {} LIMIT 2000;",
+                        tgt_dialect.quote_qualified(&tgt_db, &tbl),
+                        order_by_for(tgt_dialect)
+                    );
                     let (left_res, right_res) = tokio::join!(
                         src_session.execute_query(&src_db, &sql_l, None, None),
                         tgt_session.execute_query(&tgt_db, &sql_r, None, None),
@@ -943,169 +948,177 @@ impl MysqlRustyApp {
             return;
         };
         let pal = self.effective_palette(ctx);
-        let mut open = true;
         let mut execute_sync = false;
         let mut cancel_sync = false;
 
-        egui::Window::new(sync.title.clone())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(640.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                pal.compact_card_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("SOURCE (FROM):")
-                                .small()
-                                .strong()
-                                .color(pal.accent_text),
-                        );
-                        ui.label(
-                            RichText::new(&sync.source_label)
-                                .strong()
-                                .color(pal.text_primary),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("TARGET (TO — WILL BE MODIFIED):")
-                                .small()
-                                .strong()
-                                .color(pal.warning),
-                        );
-                        ui.label(
-                            RichText::new(&sync.target_label)
-                                .strong()
-                                .color(pal.warning),
-                        );
-                    });
+        let modal_resp = egui::Modal::new(egui::Id::unique("db_sync_confirm_modal")).show(ctx, |ui| {
+            ui.set_min_width(580.0);
+            ui.set_max_width(720.0);
+            ui.heading(sync.title.clone());
+            ui.add_space(6.0);
+
+            pal.compact_card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "Transactional execution (START TRANSACTION ... COMMIT, {} statement(s))",
-                            sync.statement_count
-                        ))
-                        .small()
-                        .color(pal.muted_text),
+                        RichText::new("SOURCE (FROM):")
+                            .small()
+                            .strong()
+                            .color(pal.accent_text),
+                    );
+                    ui.label(
+                        RichText::new(&sync.source_label)
+                            .strong()
+                            .color(pal.text_primary),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("TARGET (TO — WILL BE MODIFIED):")
+                            .small()
+                            .strong()
+                            .color(pal.warning),
+                    );
+                    ui.label(
+                        RichText::new(&sync.target_label)
+                            .strong()
+                            .color(pal.warning),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Transactional execution (START TRANSACTION ... COMMIT, {} statement(s))",
+                        sync.statement_count
+                    ))
+                    .small()
+                    .color(pal.muted_text),
+                );
+            });
+
+            ui.add_space(6.0);
+            if !sync.target_is_local {
+                pal.banner_frame(pal.danger_bg, pal.danger).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("BLOCKED: Target must be a 'local' or 'localhost' server to prevent overwriting dev/uat/prod.")
+                            .color(pal.text_primary)
+                            .strong(),
+                    );
+                });
+                ui.add_space(4.0);
+            } else if sync.target_is_read_only {
+                ui.colored_label(
+                    pal.danger,
+                    "BLOCKED: Target connection is in Read-Only mode.",
+                );
+                ui.add_space(4.0);
+            } else if sync.target_is_prod {
+                ui.colored_label(
+                    pal.danger,
+                    "WARNING: Target connection is marked as PRODUCTION.",
+                );
+                ui.add_space(4.0);
+            }
+
+            ui.label(RichText::new("SQL to execute on Target:").small().strong());
+            egui::ScrollArea::vertical()
+                .id_salt("db_sync_confirm_sql_scroll")
+                .auto_shrink([false, false])
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    let mut sql_preview = sync.sql.as_str();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut sql_preview)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
                     );
                 });
 
-                ui.add_space(6.0);
-                if !sync.target_is_local {
-                    pal.banner_frame(pal.danger_bg, pal.danger).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("BLOCKED: Target must be a 'local' or 'localhost' server to prevent overwriting dev/uat/prod.")
-                                .color(pal.text_primary)
-                                .strong(),
-                        );
-                    });
-                    ui.add_space(4.0);
-                } else if sync.target_is_read_only {
-                    ui.colored_label(
-                        pal.danger,
-                        "BLOCKED: Target connection is in Read-Only mode.",
-                    );
-                    ui.add_space(4.0);
-                } else if sync.target_is_prod {
-                    ui.colored_label(
-                        pal.danger,
-                        "WARNING: Target connection is marked as PRODUCTION.",
-                    );
-                    ui.add_space(4.0);
-                }
-
-                ui.label(RichText::new("SQL to execute on Target:").small().strong());
-                let mut sql_preview = sync.sql.clone();
-                let sync_sql_h = (ui.available_height() - 68.0).max(140.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("db_sync_confirm_sql_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(sync_sql_h)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut sql_preview)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-
-                ui.add_space(6.0);
-                if self.db_sync_running {
-                    let (done, total, current_stmt) = self
-                        .db_sync_progress
-                        .clone()
-                        .unwrap_or((0, sync.statement_count.max(1), "Starting transaction...".to_string()));
-                    let progress = if total > 0 {
-                        (done as f32 / total as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .show_percentage()
-                            .text(format!("Executing {done}/{total}")),
-                    );
-                    ui.label(
-                        RichText::new(current_stmt)
-                            .small()
-                            .monospace()
-                            .color(pal.muted_text),
-                    );
+            ui.add_space(6.0);
+            if self.db_sync_running {
+                let (done, total, current_stmt) = self
+                    .db_sync_progress
+                    .clone()
+                    .unwrap_or((0, sync.statement_count.max(1), "Starting transaction...".to_string()));
+                let progress = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
                 } else {
-                    let can_run = sync.target_is_local && !sync.target_is_read_only;
-                    ui.add_enabled_ui(can_run, |ui| {
-                        ui.checkbox(
-                            &mut self.db_sync_confirm_checked,
-                            format!("I reviewed Source -> Target and confirm executing on `{}`", sync.target_label),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ready = can_run && self.db_sync_confirm_checked;
-                        if ui
-                            .add_enabled(
-                                ready,
-                                pal.danger_button("Confirm & Execute on Target"),
-                            )
-                            .clicked()
-                        {
-                            execute_sync = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_sync = true;
-                        }
-                    });
-                }
-            });
-
-        if !open || cancel_sync {
-            if !self.db_sync_running {
-                self.pending_db_sync = None;
-                self.db_sync_confirm_checked = false;
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(progress)
+                        .show_percentage()
+                        .text(format!("Executing {done}/{total}")),
+                );
+                ui.label(
+                    RichText::new(current_stmt)
+                        .small()
+                        .monospace()
+                        .color(pal.muted_text),
+                );
+            } else {
+                let can_run = sync.target_is_local && !sync.target_is_read_only;
+                ui.add_enabled_ui(can_run, |ui| {
+                    ui.checkbox(
+                        &mut self.db_sync_confirm_checked,
+                        format!("I reviewed Source -> Target and confirm executing on `{}`", sync.target_label),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = can_run && self.db_sync_confirm_checked;
+                    if ui
+                        .add_enabled(
+                            ready,
+                            pal.danger_button("Confirm & Execute on Target"),
+                        )
+                        .clicked()
+                    {
+                        execute_sync = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_sync = true;
+                    }
+                });
             }
+        });
+
+        if (modal_resp.should_close() || cancel_sync) && !self.db_sync_running {
+            self.pending_db_sync = None;
+            self.db_sync_confirm_checked = false;
             return;
         }
 
-        if execute_sync
-            && sync.target_is_local
-            && !sync.target_is_read_only
-            && let Some(tgt_session) = self.diff_server_session(sync.target_ws_idx)
-        {
+        if execute_sync {
+            let live_prof = self.diff_server_profile(sync.target_ws_id);
+            let live_srv_label = self.diff_server_label(sync.target_ws_id);
+            let live_is_local = Self::is_profile_local(live_prof, &live_srv_label);
+            let live_is_read_only = live_prof.is_some_and(|p| p.read_only);
+            let live_session = self.diff_server_session(sync.target_ws_id);
+            if !live_is_local || live_is_read_only || live_session.is_none() {
+                self.status_banner =
+                    "Sync blocked: target workspace changed, disconnected, is read-only, or is not local."
+                        .to_string();
+                self.pending_db_sync = None;
+                self.db_sync_confirm_checked = false;
+                return;
+            }
+            let tgt_session = live_session.expect("checked Some");
             self.db_sync_running = true;
-            let stmts: Vec<String> = split_sql_statements(&sync.sql)
-                .into_iter()
-                .filter(|s| {
-                    s.lines().any(|line| {
-                        let t = line.trim();
-                        !t.is_empty() && !t.starts_with("--")
-                    })
+            let stmts: Vec<String> = crate::sql_reader::SqlStatementReader::with_dialect(
+                std::io::Cursor::new(sync.sql.as_bytes()),
+                tgt_session.dialect(),
+            )
+            .filter_map(Result::ok)
+            .filter(|s| {
+                s.lines().any(|line| {
+                    let t = line.trim();
+                    !t.is_empty() && !t.starts_with("--")
                 })
-                .collect();
+            })
+            .collect();
             let total = stmts.len();
             self.db_sync_progress = Some((0, total, "START TRANSACTION;".to_string()));
-            let tgt_ws_idx = sync.target_ws_idx;
+            let tgt_ws_id = sync.target_ws_id;
             let tgt_db = sync.target_db.clone();
             let reload_schema = sync.reload_target_schema;
             let tx = self.tx.clone();
@@ -1131,7 +1144,7 @@ impl MysqlRustyApp {
                     && let Err(e) = tgt_session.execute_query(&tgt_db, sql, None, None).await
                 {
                     let _ = tx.send(AsyncEvent::DbSyncFinished {
-                        target_ws_idx: tgt_ws_idx,
+                        target_ws_id: tgt_ws_id,
                         target_db: tgt_db,
                         reload_schema,
                         result: Err(format!("Failed to disable foreign key checks: {e:#}")),
@@ -1169,7 +1182,7 @@ impl MysqlRustyApp {
                             let _ = tgt_session.execute_query(&tgt_db, sql, None, None).await;
                         }
                         let _ = tx.send(AsyncEvent::DbSyncFinished {
-                            target_ws_idx: tgt_ws_idx,
+                            target_ws_id: tgt_ws_id,
                             target_db: tgt_db,
                             reload_schema,
                             result: Err(format!(
@@ -1200,7 +1213,7 @@ impl MysqlRustyApp {
                             let _ = tgt_session.execute_query(&tgt_db, sql, None, None).await;
                         }
                         let _ = tx.send(AsyncEvent::DbSyncFinished {
-                            target_ws_idx: tgt_ws_idx,
+                            target_ws_id: tgt_ws_id,
                             target_db: tgt_db,
                             reload_schema,
                             result: Err(format!("Failed to start transaction: {e:#}")),
@@ -1224,7 +1237,7 @@ impl MysqlRustyApp {
                                 let _ = tgt_session.execute_query(&tgt_db, sql, None, None).await;
                             }
                             let _ = tx.send(AsyncEvent::DbSyncFinished {
-                                target_ws_idx: tgt_ws_idx,
+                                target_ws_id: tgt_ws_id,
                                 target_db: tgt_db,
                                 reload_schema,
                                 result: Err(format!(
@@ -1250,7 +1263,7 @@ impl MysqlRustyApp {
                     }
                     if let Err(e) = commit_res {
                         let _ = tx.send(AsyncEvent::DbSyncFinished {
-                            target_ws_idx: tgt_ws_idx,
+                            target_ws_id: tgt_ws_id,
                             target_db: tgt_db,
                             reload_schema,
                             result: Err(format!("Failed to commit transaction: {e:#}")),
@@ -1262,7 +1275,7 @@ impl MysqlRustyApp {
                 }
 
                 let _ = tx.send(AsyncEvent::DbSyncFinished {
-                    target_ws_idx: tgt_ws_idx,
+                    target_ws_id: tgt_ws_id,
                     target_db: tgt_db,
                     reload_schema,
                     result: Ok(executed),

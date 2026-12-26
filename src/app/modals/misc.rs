@@ -6,57 +6,84 @@ impl MysqlRustyApp {
             return;
         }
         let pal = self.effective_palette(ctx);
-        let mut open = self.show_safety_modal;
+        let mut cancel_confirmed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut execute_confirmed = false;
 
-        egui::Window::new(rust_i18n::t!("safety_modal.title"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(460.0)
-            .show(ctx, |ui| {
-                pal.banner_frame(pal.danger_bg, pal.danger).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(&self.safety_warning_msg)
-                            .color(pal.text_primary)
-                            .strong(),
-                    );
-                });
-
-                ui.add_space(8.0);
-                ui.label(RichText::new(rust_i18n::t!("safety_modal.target_stmt")).strong());
-                egui::ScrollArea::vertical()
-                    .id_salt("safety_sql_scroll")
-                    .max_height(110.0)
-                    .show(ui, |ui| {
-                        ui.code(&self.pending_safe_sql);
-                    });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(pal.danger_button(rust_i18n::t!("safety_modal.proceed")))
-                        .clicked()
-                    {
-                        execute_confirmed = true;
-                    }
-
-                    if ui.button(rust_i18n::t!("safety_modal.cancel")).clicked() {
-                        self.show_safety_modal = false;
-                        self.pending_safe_sql.clear();
-                    }
-                });
+        egui::Modal::new(egui::Id::unique("safety_guard_modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading(
+                RichText::new(rust_i18n::t!("safety_modal.title"))
+                    .color(pal.danger)
+                    .size(16.0),
+            );
+            ui.add_space(6.0);
+            pal.banner_frame(pal.danger_bg, pal.danger).show(ui, |ui| {
+                ui.label(
+                    RichText::new(&self.safety_warning_msg)
+                        .color(pal.text_primary)
+                        .strong(),
+                );
             });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new(rust_i18n::t!("safety_modal.target_stmt")).strong());
+            egui::ScrollArea::vertical()
+                .id_salt("safety_sql_scroll")
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    ui.code(&self.pending_safe_sql);
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(pal.danger_button(rust_i18n::t!("safety_modal.proceed")))
+                    .clicked()
+                {
+                    execute_confirmed = true;
+                }
+
+                if ui.button(rust_i18n::t!("safety_modal.cancel")).clicked() {
+                    cancel_confirmed = true;
+                }
+            });
+        });
 
         if execute_confirmed {
             self.show_safety_modal = false;
-            let sql = std::mem::take(&mut self.pending_safe_sql);
-            self.execute_sql_forced(sql);
-        } else if !open {
+            self.pending_safe_sql.clear();
+            if let Some(action) = self.pending_safety_action.take() {
+                match action {
+                    PendingSafetyAction::Sql(sql) => self.execute_sql_forced(sql),
+                    PendingSafetyAction::CellEdits {
+                        workspace_id,
+                        tab_id,
+                        database,
+                        table,
+                        edits,
+                    } => self.spawn_apply_cell_edits(workspace_id, tab_id, database, table, edits),
+                    PendingSafetyAction::RowDeletes {
+                        workspace_id,
+                        tab_id,
+                        database,
+                        table,
+                        pk_column,
+                        pk_values,
+                    } => self.spawn_apply_row_deletes(
+                        workspace_id,
+                        tab_id,
+                        database,
+                        table,
+                        pk_column,
+                        pk_values,
+                    ),
+                }
+            }
+        } else if cancel_confirmed {
             self.show_safety_modal = false;
             self.pending_safe_sql.clear();
+            self.pending_safety_action = None;
         }
     }
 
@@ -214,7 +241,7 @@ impl MysqlRustyApp {
                             .color(pal.muted_text),
                     );
                     if inspector.formatted_json.is_some() {
-                        pal.badge(ui, "VALID JSON", pal.success_bg, pal.success);
+                        pal.badge(ui, "VALID JSON", pal.success, pal.success_bg);
                     }
                 });
                 ui.separator();
@@ -460,11 +487,11 @@ impl MysqlRustyApp {
             self.command_palette_selected = filtered.len() - 1;
         }
 
-        let (down_pressed, up_pressed, enter_pressed) = ctx.input(|i| {
+        let (down_pressed, up_pressed, enter_pressed) = ctx.input_mut(|i| {
             (
-                i.key_pressed(egui::Key::ArrowDown),
-                i.key_pressed(egui::Key::ArrowUp),
-                i.key_pressed(egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
             )
         });
 
@@ -488,6 +515,7 @@ impl MysqlRustyApp {
         let pal = self.effective_palette(ctx);
         let mut open = self.show_command_palette;
         egui::Window::new("Command Palette")
+            .id(egui::Id::unique("command_palette_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -570,6 +598,9 @@ impl MysqlRustyApp {
                                     })
                                     .response;
 
+                                if is_selected && (down_pressed || up_pressed) {
+                                    row_resp.scroll_to_me(None);
+                                }
                                 if row_resp.interact(egui::Sense::click()).clicked() {
                                     chosen_action = Some(item.action.clone());
                                 }
@@ -584,9 +615,8 @@ impl MysqlRustyApp {
             self.show_command_palette = false;
             match action {
                 PaletteAction::NewTab => {
-                    let n = self.tabs.len() + 1;
-                    self.tabs
-                        .push(QueryTab::new(format!("Query {}", n), String::new()));
+                    let title = self.next_query_tab_title_prefix("Query");
+                    self.tabs.push(QueryTab::new(title, String::new()));
                     self.active_tab_idx = self.tabs.len() - 1;
                 }
                 PaletteAction::RunQuery => {
@@ -698,7 +728,7 @@ impl MysqlRustyApp {
                 } else {
                     self.keymap.set(target_action, sc);
                     self.config.keybindings = self.keymap.to_overrides();
-                    let _ = self.config.save();
+                    let _ = self.config.save_preferences();
                     self.rebinding_action = None;
                     self.rebind_conflict_msg = None;
                 }
@@ -731,7 +761,7 @@ impl MysqlRustyApp {
                         if ui.button("Reset to defaults").clicked() {
                             self.keymap.reset_to_defaults();
                             self.config.keybindings.clear();
-                            let _ = self.config.save();
+                            let _ = self.config.save_preferences();
                             self.rebinding_action = None;
                             self.rebind_conflict_msg = None;
                         }
@@ -845,37 +875,33 @@ impl MysqlRustyApp {
         if self.tour.show_welcome {
             let mut start = false;
             let mut skip = false;
-            egui::Window::new("Welcome to MySQL-Rusty")
-                .collapsible(false)
-                .resizable(false)
-                .default_width(460.0)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.heading("Welcome!");
-                    ui.add_space(6.0);
-                    ui.label("MySQL-Rusty is a native Rust SQL client with built-in AI assistance, ER diagrams, schema/data diff, and multi-database support (MySQL, PostgreSQL, SQLite).");
-                    ui.add_space(8.0);
-                    ui.label("Take a quick 5-step guided tour using the offline Demo Sandbox, or jump straight into your workspace.");
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(pal.primary_button("Start 5-Step Tour (Demo Sandbox)"))
-                            .clicked()
-                        {
-                            start = true;
-                        }
-                        if ui.button("Skip for now").clicked() {
-                            skip = true;
-                        }
-                    });
+            egui::Modal::new(egui::Id::unique("welcome_onboarding_modal")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.heading("Welcome to MySQL-Rusty!");
+                ui.add_space(6.0);
+                ui.label("MySQL-Rusty is a native Rust SQL client with built-in AI assistance, ER diagrams, schema/data diff, and multi-database support (MySQL, PostgreSQL, SQLite).");
+                ui.add_space(8.0);
+                ui.label("Take a quick 5-step guided tour using the offline Demo Sandbox, or jump straight into your workspace.");
+                ui.add_space(12.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(pal.primary_button("Start 5-Step Tour (Demo Sandbox)"))
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if ui.button("Skip for now").clicked() {
+                        skip = true;
+                    }
                 });
+            });
             if start {
                 self.start_demo_onboarding_tour();
             } else if skip {
                 self.tour.skip();
                 self.config.onboarding_completed = true;
-                let _ = self.config.save();
+                let _ = self.config.save_preferences();
             }
             return;
         }
@@ -884,7 +910,11 @@ impl MysqlRustyApp {
             return;
         };
 
-        if step.anchor == crate::tour::TourAnchor::AiPanel && !self.show_ai_panel {
+        if step.anchor == crate::tour::TourAnchor::SchemaTree {
+            self.show_sidebar = true;
+            self.zen_mode = false;
+            self.sidebar_tab = SidebarTab::Schema;
+        } else if step.anchor == crate::tour::TourAnchor::AiPanel && !self.show_ai_panel {
             self.show_ai_panel = true;
         }
 
@@ -911,6 +941,7 @@ impl MysqlRustyApp {
             step.index + 1,
             crate::tour::TOUR_STEPS.len()
         ))
+        .id(egui::Id::unique("guided_tour_card_window"))
         .collapsible(false)
         .resizable(false)
         .default_width(360.0)

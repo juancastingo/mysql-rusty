@@ -13,20 +13,30 @@ impl MysqlRustyApp {
         let Some(session) = self.active_session.clone() else {
             return;
         };
+        let Some(ws_id) = self.active_workspace_id() else {
+            return;
+        };
         self.is_loading_variables = true;
+        self.server_variables_attempted = true;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = session
+            let result = session
                 .list_server_variables()
                 .await
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(AsyncEvent::ServerVariablesLoaded(res));
+            let _ = tx.send(AsyncEvent::ServerVariablesLoaded {
+                workspace_id: ws_id,
+                result,
+            });
         });
     }
 
     pub fn refresh_server_admin(&mut self) {
         let Some(session) = self.active_session.clone() else {
             self.status_banner = "Not connected to any database session.".to_string();
+            return;
+        };
+        let Some(ws_id) = self.active_workspace_id() else {
             return;
         };
         self.is_server_admin_loading = true;
@@ -38,6 +48,7 @@ impl MysqlRustyApp {
                 .map_err(|e| format!("{e:#}"));
             let proc_res = session.list_processes().await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::ServerAdminLoaded {
+                workspace_id: ws_id,
                 status: status_res,
                 processes: proc_res,
             });
@@ -61,6 +72,7 @@ impl MysqlRustyApp {
     }
 
     pub(crate) fn render_server_admin(&mut self, ui: &mut Ui) {
+        let pal = self.effective_palette(ui.ctx());
         let Some(_session) = self.active_session.as_ref() else {
             ui.label(
                 RichText::new(
@@ -76,7 +88,7 @@ impl MysqlRustyApp {
         ui.horizontal(|ui| {
             ui.heading(
                 RichText::new("Server Administration & Process Monitor")
-                    .color(Color32::from_rgb(56, 189, 248))
+                    .color(pal.accent_text)
                     .strong(),
             );
             ui.add_space(16.0);
@@ -125,7 +137,7 @@ impl MysqlRustyApp {
         }
 
         if self.server_admin_subtab == ServerAdminSubtab::ServerVariables {
-            if self.server_variables.is_empty() && !self.is_loading_variables {
+            if !self.server_variables_attempted && !self.is_loading_variables {
                 self.fetch_server_variables();
             }
             ui.horizontal(|ui| {
@@ -188,18 +200,14 @@ impl MysqlRustyApp {
                     body.rows(20.0, filtered_vars.len(), |mut row| {
                         let (k, v) = filtered_vars[row.index()];
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(k)
-                                    .monospace()
-                                    .color(Color32::from_rgb(56, 189, 248)),
-                            );
+                            ui.label(RichText::new(k).monospace().color(pal.accent_text));
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(v).monospace());
                         });
                         row.col(|ui| {
                             if ui
-                                .small_button("📋")
+                                .small_button("Copy")
                                 .on_hover_text("Copy variable value")
                                 .clicked()
                             {
@@ -241,28 +249,16 @@ impl MysqlRustyApp {
 
         ui.horizontal_wrapped(|ui| {
             let cards = [
-                ("Uptime", &uptime_disp, Color32::from_rgb(56, 189, 248)),
-                (
-                    "Connections",
-                    &threads_disp,
-                    Color32::from_rgb(52, 211, 153),
-                ),
-                (
-                    "Total Queries",
-                    &queries_disp,
-                    Color32::from_rgb(192, 132, 252),
-                ),
-                ("Slow Queries", &slow_disp, Color32::from_rgb(251, 146, 60)),
-                (
-                    "InnoDB Buffer",
-                    &buffer_disp,
-                    Color32::from_rgb(45, 212, 191),
-                ),
+                ("Uptime", &uptime_disp, pal.accent_text),
+                ("Connections", &threads_disp, pal.success),
+                ("Total Queries", &queries_disp, pal.purple),
+                ("Slow Queries", &slow_disp, pal.warning),
+                ("InnoDB Buffer", &buffer_disp, pal.accent),
             ];
 
             for (title, value, color) in cards {
                 egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(15, 23, 42))
+                    .fill(pal.surface_bg)
                     .stroke(Stroke::new(1.0, color))
                     .show(ui, |ui| {
                         ui.set_width(140.0);
@@ -280,7 +276,7 @@ impl MysqlRustyApp {
                         RichText::new("Live QPS (Queries / Sec)")
                             .strong()
                             .small()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                            .color(pal.accent_text),
                     );
                     Plot::new("qps_history_plot")
                         .height(85.0)
@@ -288,7 +284,7 @@ impl MysqlRustyApp {
                         .show(ui, |plot_ui| {
                             plot_ui.line(
                                 Line::new("QPS", PlotPoints::new(self.qps_history.clone()))
-                                    .color(Color32::from_rgb(56, 189, 248))
+                                    .color(pal.accent_text)
                                     .width(2.0),
                             );
                         });
@@ -298,7 +294,7 @@ impl MysqlRustyApp {
                         RichText::new("Active Connections (Threads)")
                             .strong()
                             .small()
-                            .color(Color32::from_rgb(52, 211, 153)),
+                            .color(pal.success),
                     );
                     Plot::new("threads_history_plot")
                         .height(85.0)
@@ -306,7 +302,7 @@ impl MysqlRustyApp {
                         .show(ui, |plot_ui| {
                             plot_ui.line(
                                 Line::new("Threads", PlotPoints::new(self.threads_history.clone()))
-                                    .color(Color32::from_rgb(52, 211, 153))
+                                    .color(pal.success)
                                     .width(2.0),
                             );
                         });
@@ -314,8 +310,19 @@ impl MysqlRustyApp {
             });
         }
 
+        let is_pg = self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.dialect() == crate::dialect::Dialect::Postgres);
         ui.add_space(8.0);
-        ui.label(RichText::new("Live Process List (SHOW FULL PROCESSLIST):").strong());
+        ui.label(
+            RichText::new(if is_pg {
+                "Live Process List (pg_stat_activity):"
+            } else {
+                "Live Process List (SHOW FULL PROCESSLIST):"
+            })
+            .strong(),
+        );
         ui.separator();
 
         if let Some(result) = &self.server_processes {
@@ -324,103 +331,186 @@ impl MysqlRustyApp {
 
             let text_height = egui::TextStyle::Body.resolve(ui.style()).size.max(14.0) + 8.0;
 
-            TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(60.0).at_least(40.0)) // Id
-                .column(Column::initial(90.0).at_least(60.0)) // User
-                .column(Column::initial(130.0).at_least(80.0)) // Host
-                .column(Column::initial(110.0).at_least(60.0)) // DB
-                .column(Column::initial(80.0).at_least(60.0)) // Command
-                .column(Column::initial(60.0).at_least(40.0)) // Time
-                .column(Column::initial(90.0).at_least(50.0)) // State
-                .column(Column::remainder().at_least(180.0)) // Info
-                .column(Column::exact(80.0)) // Action
-                .header(24.0, |mut header| {
-                    header.col(|ui| {
-                        ui.strong("Id");
-                    });
-                    header.col(|ui| {
-                        ui.strong("User");
-                    });
-                    header.col(|ui| {
-                        ui.strong("Host");
-                    });
-                    header.col(|ui| {
-                        ui.strong("DB");
-                    });
-                    header.col(|ui| {
-                        ui.strong("Command");
-                    });
-                    header.col(|ui| {
-                        ui.strong("Time (s)");
-                    });
-                    header.col(|ui| {
-                        ui.strong("State");
-                    });
-                    header.col(|ui| {
-                        ui.strong("Info");
-                    });
-                    header.col(|ui| {
-                        ui.strong("Action");
-                    });
-                })
-                .body(|body| {
-                    body.rows(text_height, num_rows, |mut row| {
-                        let row_idx = row.index();
-                        if let Some(r) = procs.rows.get(row_idx) {
-                            let id_val = r.first().map(|c| c.display_text()).unwrap_or_default();
-                            let user_val = r.get(1).map(|c| c.display_text()).unwrap_or_default();
-                            let host_val = r.get(2).map(|c| c.display_text()).unwrap_or_default();
-                            let db_val = r.get(3).map(|c| c.display_text()).unwrap_or_default();
-                            let cmd_val = r.get(4).map(|c| c.display_text()).unwrap_or_default();
-                            let time_val = r.get(5).map(|c| c.display_text()).unwrap_or_default();
-                            let state_val = r.get(6).map(|c| c.display_text()).unwrap_or_default();
-                            let info_val = r.get(7).map(|c| c.display_text()).unwrap_or_default();
-
-                            row.col(|ui| {
-                                ui.monospace(&id_val);
-                            });
-                            row.col(|ui| {
-                                ui.label(&user_val);
-                            });
-                            row.col(|ui| {
-                                ui.label(&host_val);
-                            });
-                            row.col(|ui| {
-                                ui.label(&db_val);
-                            });
-                            row.col(|ui| {
-                                ui.label(&cmd_val);
-                            });
-                            row.col(|ui| {
-                                ui.monospace(&time_val);
-                            });
-                            row.col(|ui| {
-                                ui.label(&state_val);
-                            });
-                            row.col(|ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&info_val).monospace().small())
-                                        .truncate(),
-                                );
-                            });
-                            row.col(|ui| {
-                                if let Ok(conn_id) = id_val.parse::<u64>()
-                                    && ui
-                                        .small_button(
-                                            RichText::new("Kill")
-                                                .color(Color32::from_rgb(239, 68, 68)),
-                                        )
-                                        .clicked()
-                                {
-                                    kill_query_id = Some(conn_id);
-                                }
+            if procs.columns.len() == 6 {
+                TableBuilder::new(ui)
+                    .id_salt("pg_process_list_table")
+                    .striped(true)
+                    .resizable(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::initial(64.0).at_least(48.0).clip(true)) // pid
+                    .column(Column::initial(110.0).at_least(60.0).clip(true)) // usename
+                    .column(Column::initial(120.0).at_least(60.0).clip(true)) // datname
+                    .column(Column::initial(110.0).at_least(60.0).clip(true)) // state
+                    .column(Column::initial(100.0).at_least(60.0).clip(true)) // duration
+                    .column(Column::remainder().at_least(180.0).clip(true)) // query
+                    .column(Column::exact(80.0)) // Action
+                    .header(24.0, |mut header| {
+                        for col_name in &procs.columns {
+                            header.col(|ui| {
+                                ui.strong(col_name);
                             });
                         }
+                        header.col(|ui| {
+                            ui.strong("Action");
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(text_height, num_rows, |mut row| {
+                            let row_idx = row.index();
+                            if let Some(r) = procs.rows.get(row_idx) {
+                                let pid_val =
+                                    r.first().map(|c| c.display_text()).unwrap_or_default();
+                                let user_val =
+                                    r.get(1).map(|c| c.display_text()).unwrap_or_default();
+                                let db_val = r.get(2).map(|c| c.display_text()).unwrap_or_default();
+                                let state_val =
+                                    r.get(3).map(|c| c.display_text()).unwrap_or_default();
+                                let dur_val =
+                                    r.get(4).map(|c| c.display_text()).unwrap_or_default();
+                                let query_val =
+                                    r.get(5).map(|c| c.display_text()).unwrap_or_default();
+
+                                row.col(|ui| {
+                                    ui.monospace(&pid_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&user_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&db_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&state_val);
+                                });
+                                row.col(|ui| {
+                                    ui.monospace(&dur_val);
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&query_val).monospace().small(),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    if let Ok(conn_id) = pid_val.parse::<u64>()
+                                        && ui
+                                            .small_button(RichText::new("Cancel").color(pal.danger))
+                                            .clicked()
+                                    {
+                                        kill_query_id = Some(conn_id);
+                                    }
+                                });
+                            }
+                        });
                     });
-                });
+            } else {
+                TableBuilder::new(ui)
+                    .id_salt("mysql_process_list_table")
+                    .striped(true)
+                    .resizable(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::initial(60.0).at_least(40.0).clip(true)) // Id
+                    .column(Column::initial(90.0).at_least(60.0).clip(true)) // User
+                    .column(Column::initial(130.0).at_least(80.0).clip(true)) // Host
+                    .column(Column::initial(110.0).at_least(60.0).clip(true)) // DB
+                    .column(Column::initial(80.0).at_least(60.0).clip(true)) // Command
+                    .column(Column::initial(60.0).at_least(40.0).clip(true)) // Time
+                    .column(Column::initial(90.0).at_least(50.0).clip(true)) // State
+                    .column(Column::remainder().at_least(180.0).clip(true)) // Info
+                    .column(Column::exact(80.0)) // Action
+                    .header(24.0, |mut header| {
+                        header.col(|ui| {
+                            ui.strong("Id");
+                        });
+                        header.col(|ui| {
+                            ui.strong("User");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Host");
+                        });
+                        header.col(|ui| {
+                            ui.strong("DB");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Command");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Time (s)");
+                        });
+                        header.col(|ui| {
+                            ui.strong("State");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Info");
+                        });
+                        header.col(|ui| {
+                            ui.strong("Action");
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(text_height, num_rows, |mut row| {
+                            let row_idx = row.index();
+                            if let Some(r) = procs.rows.get(row_idx) {
+                                let id_val =
+                                    r.first().map(|c| c.display_text()).unwrap_or_default();
+                                let user_val =
+                                    r.get(1).map(|c| c.display_text()).unwrap_or_default();
+                                let host_val =
+                                    r.get(2).map(|c| c.display_text()).unwrap_or_default();
+                                let db_val = r.get(3).map(|c| c.display_text()).unwrap_or_default();
+                                let cmd_val =
+                                    r.get(4).map(|c| c.display_text()).unwrap_or_default();
+                                let time_val =
+                                    r.get(5).map(|c| c.display_text()).unwrap_or_default();
+                                let state_val =
+                                    r.get(6).map(|c| c.display_text()).unwrap_or_default();
+                                let info_val =
+                                    r.get(7).map(|c| c.display_text()).unwrap_or_default();
+
+                                row.col(|ui| {
+                                    ui.monospace(&id_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&user_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&host_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&db_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&cmd_val);
+                                });
+                                row.col(|ui| {
+                                    ui.monospace(&time_val);
+                                });
+                                row.col(|ui| {
+                                    ui.label(&state_val);
+                                });
+                                row.col(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&info_val).monospace().small(),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    if let Ok(conn_id) = id_val.parse::<u64>()
+                                        && ui
+                                            .small_button(RichText::new("Kill").color(pal.danger))
+                                            .clicked()
+                                    {
+                                        kill_query_id = Some(conn_id);
+                                    }
+                                });
+                            }
+                        });
+                    });
+            }
         } else {
             ui.label(
                 RichText::new(
@@ -439,7 +529,11 @@ impl MysqlRustyApp {
         let Some(session) = self.active_session.clone() else {
             return;
         };
+        let Some(ws_id) = self.active_workspace_id() else {
+            return;
+        };
         self.slow_queries_loading = true;
+        self.slow_queries_attempted = true;
         let limit = self.slow_queries_limit;
         let schema_filter = if self.slow_queries_only_current_db && !self.active_database.is_empty()
         {
@@ -449,7 +543,7 @@ impl MysqlRustyApp {
         };
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = async {
+            let result = async {
                 let enabled = session.performance_schema_enabled().await?;
                 let qr = if enabled {
                     session
@@ -457,6 +551,7 @@ impl MysqlRustyApp {
                         .await?
                 } else {
                     QueryResult {
+                        result_id: crate::db::next_result_id(),
                         sql: String::new(),
                         database: String::new(),
                         columns: Vec::new(),
@@ -474,7 +569,10 @@ impl MysqlRustyApp {
             }
             .await
             .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(AsyncEvent::SlowQueriesLoaded(res));
+            let _ = tx.send(AsyncEvent::SlowQueriesLoaded {
+                workspace_id: ws_id,
+                result,
+            });
         });
     }
 
@@ -493,7 +591,8 @@ impl MysqlRustyApp {
     }
 
     fn render_slow_queries_subtab(&mut self, ui: &mut Ui) {
-        if self.slow_queries_enabled.is_none() && !self.slow_queries_loading {
+        let pal = self.effective_palette(ui.ctx());
+        if !self.slow_queries_attempted && !self.slow_queries_loading {
             self.fetch_slow_queries();
         }
 
@@ -505,7 +604,7 @@ impl MysqlRustyApp {
 
         let mut trigger_refresh = false;
         let mut trigger_reset = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .checkbox(
                     &mut self.slow_queries_only_current_db,
@@ -537,7 +636,7 @@ impl MysqlRustyApp {
             }
             if self.slow_queries_confirm_reset {
                 if ui
-                    .button(RichText::new("Confirm Reset").color(Color32::from_rgb(248, 113, 113)))
+                    .button(RichText::new("Confirm Reset").color(pal.danger))
                     .clicked()
                 {
                     self.slow_queries_confirm_reset = false;
@@ -566,20 +665,21 @@ impl MysqlRustyApp {
         }
 
         if let Some(err) = &self.slow_queries_error {
-            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+            ui.colored_label(pal.danger, err);
             return;
         }
 
         if self.slow_queries_enabled == Some(false) {
             let snippet = "[mysqld]\nperformance_schema=ON";
             egui::Frame::new()
-                .fill(Color32::from_rgb(30, 41, 59))
+                .fill(pal.card_bg)
+                .stroke(Stroke::new(1.0, pal.card_border))
                 .inner_margin(12.0)
                 .corner_radius(egui::CornerRadius::same(6))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("performance_schema is disabled on this server.")
-                            .color(Color32::from_rgb(251, 191, 36))
+                            .color(pal.warning)
                             .strong(),
                     );
                     ui.label("Add the following to my.cnf and restart MySQL to enable statement digests:");
@@ -600,98 +700,100 @@ impl MysqlRustyApp {
         let mut open_sql: Option<String> = None;
         let mut explain_sql: Option<String> = None;
 
-        egui::ScrollArea::both().show(ui, |ui| {
-            egui::Grid::new("slow_queries_grid")
-                .striped(true)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    for h in [
-                        "DB",
-                        "Query",
-                        "Calls",
-                        "Total (s)",
-                        "Avg (ms)",
-                        "Max (ms)",
-                        "Examined/Sent",
-                        "No Index",
-                        "Actions",
-                    ] {
-                        ui.label(RichText::new(h).strong());
-                    }
-                    ui.end_row();
-
-                    for row in &res.rows {
-                        let cell_str = |idx: usize| -> String {
-                            row.get(idx).map(|c| c.display_text()).unwrap_or_default()
-                        };
-                        let cell_num =
-                            |idx: usize| -> f64 { cell_str(idx).parse::<f64>().unwrap_or(0.0) };
-                        let db = cell_str(0);
-                        let digest = cell_str(1);
-                        let calls = cell_str(2);
-                        let total_s = cell_str(3);
-                        let avg_ms = cell_str(4);
-                        let max_ms = cell_str(5);
-                        let examined = cell_num(6);
-                        let sent = cell_num(7);
-                        let no_idx = cell_num(8) as u64 + cell_num(9) as u64;
-                        let sample = row
-                            .get(12)
-                            .map(|c| c.display_text())
-                            .filter(|s| !s.is_empty() && s != "NULL");
-
-                        let ratio = if sent > 0.0 {
-                            examined / sent
-                        } else {
-                            examined
-                        };
-                        let preview: String = digest.chars().take(72).collect();
-                        let target_sql = sample.unwrap_or_else(|| {
-                            crate::syntax::digest_placeholders_to_params(&digest)
-                        });
-
-                        ui.label(if db.is_empty() || db == "NULL" {
-                            "-"
-                        } else {
-                            &db
-                        });
-                        ui.label(RichText::new(&preview).monospace().small())
-                            .on_hover_text(&digest);
-                        ui.label(calls);
-                        ui.label(total_s);
-                        ui.label(avg_ms);
-                        ui.label(max_ms);
-                        let ratio_text = format!("{ratio:.1}x");
-                        if ratio > 100.0 {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), ratio_text);
-                        } else {
-                            ui.label(ratio_text);
+        egui::ScrollArea::both()
+            .id_salt("slow_queries_scroll")
+            .show(ui, |ui| {
+                egui::Grid::new("slow_queries_grid")
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        for h in [
+                            "DB",
+                            "Query",
+                            "Calls",
+                            "Total (s)",
+                            "Avg (ms)",
+                            "Max (ms)",
+                            "Examined/Sent",
+                            "No Index",
+                            "Actions",
+                        ] {
+                            ui.label(RichText::new(h).strong());
                         }
-                        if no_idx > 0 {
-                            ui.colored_label(Color32::from_rgb(248, 113, 113), no_idx.to_string());
-                        } else {
-                            ui.label("0");
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Open in tab").clicked() {
-                                open_sql = Some(target_sql.clone());
-                            }
-                            if ui.small_button("Explain").clicked() {
-                                explain_sql = Some(target_sql);
-                            }
-                        });
                         ui.end_row();
-                    }
-                });
-        });
+
+                        for row in &res.rows {
+                            let cell_str = |idx: usize| -> String {
+                                row.get(idx).map(|c| c.display_text()).unwrap_or_default()
+                            };
+                            let cell_num =
+                                |idx: usize| -> f64 { cell_str(idx).parse::<f64>().unwrap_or(0.0) };
+                            let db = cell_str(0);
+                            let digest = cell_str(1);
+                            let calls = cell_str(2);
+                            let total_s = cell_str(3);
+                            let avg_ms = cell_str(4);
+                            let max_ms = cell_str(5);
+                            let examined = cell_num(6);
+                            let sent = cell_num(7);
+                            let no_idx = cell_num(8) as u64 + cell_num(9) as u64;
+                            let sample = row
+                                .get(12)
+                                .map(|c| c.display_text())
+                                .filter(|s| !s.is_empty() && s != "NULL");
+
+                            let ratio = if sent > 0.0 {
+                                examined / sent
+                            } else {
+                                examined
+                            };
+                            let preview: String = digest.chars().take(72).collect();
+                            let target_sql = sample.unwrap_or_else(|| {
+                                crate::syntax::digest_placeholders_to_params(&digest)
+                            });
+
+                            ui.label(if db.is_empty() || db == "NULL" {
+                                "-"
+                            } else {
+                                &db
+                            });
+                            ui.label(RichText::new(&preview).monospace().small())
+                                .on_hover_text(&digest);
+                            ui.label(calls);
+                            ui.label(total_s);
+                            ui.label(avg_ms);
+                            ui.label(max_ms);
+                            let ratio_text = format!("{ratio:.1}x");
+                            if ratio > 100.0 {
+                                ui.colored_label(pal.danger, ratio_text);
+                            } else {
+                                ui.label(ratio_text);
+                            }
+                            if no_idx > 0 {
+                                ui.colored_label(pal.danger, no_idx.to_string());
+                            } else {
+                                ui.label("0");
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Open in tab").clicked() {
+                                    open_sql = Some(target_sql.clone());
+                                }
+                                if ui.small_button("Explain").clicked() {
+                                    explain_sql = Some(target_sql);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
 
         if let Some(sql) = open_sql {
-            let n = self.tabs.len() + 1;
-            self.tabs.push(QueryTab::new(format!("Slow {n}"), sql));
+            let title = self.next_query_tab_title_prefix("Slow");
+            self.tabs.push(QueryTab::new(title, sql));
             self.active_tab_idx = self.tabs.len() - 1;
         } else if let Some(sql) = explain_sql {
-            let n = self.tabs.len() + 1;
-            self.tabs.push(QueryTab::new(format!("Explain {n}"), sql));
+            let title = self.next_query_tab_title_prefix("Explain");
+            self.tabs.push(QueryTab::new(title, sql));
             self.active_tab_idx = self.tabs.len() - 1;
             self.execute_current_tab_query(Some("EXPLAIN"));
         }
@@ -701,11 +803,19 @@ impl MysqlRustyApp {
         let Some(session) = self.active_session.clone() else {
             return;
         };
+        let Some(ws_id) = self.active_workspace_id() else {
+            return;
+        };
         self.users_loading = true;
+        self.users_attempted = true;
+        self.user_confirm_drop = None;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = session.list_users().await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(AsyncEvent::UsersLoaded(res));
+            let result = session.list_users().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AsyncEvent::UsersLoaded {
+                workspace_id: ws_id,
+                result,
+            });
         });
     }
 
@@ -715,13 +825,16 @@ impl MysqlRustyApp {
         };
         self.selected_user_idx = Some(idx);
         self.user_new_mode = false;
+        self.user_confirm_drop = None;
         self.user_form_name = u.user.clone();
         self.user_form_host = u.host.clone();
         self.user_form_plugin = u.plugin.clone();
         self.user_form_password.clear();
-        self.user_form_expire = u.password_expired;
 
         let Some(session) = self.active_session.clone() else {
+            return;
+        };
+        let Some(ws_id) = self.active_workspace_id() else {
             return;
         };
         let tx = self.tx.clone();
@@ -731,6 +844,7 @@ impl MysqlRustyApp {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::UserGrantsLoaded {
+                workspace_id: ws_id,
                 user: u.user,
                 host: u.host,
                 grants,
@@ -739,7 +853,8 @@ impl MysqlRustyApp {
     }
 
     fn render_users_and_privileges_subtab(&mut self, ui: &mut Ui) {
-        if self.users_list.is_empty() && !self.users_loading && self.users_error.is_none() {
+        let pal = self.effective_palette(ui.ctx());
+        if !self.users_attempted && !self.users_loading && self.users_error.is_none() {
             self.fetch_users();
         }
 
@@ -751,12 +866,12 @@ impl MysqlRustyApp {
 
         if is_read_only {
             ui.colored_label(
-                Color32::from_rgb(251, 191, 36),
+                pal.warning,
                 "Read-Only connection: user creation, deletion, and privilege edits are disabled.",
             );
         }
         if let Some(err) = &self.users_error {
-            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+            ui.colored_label(pal.danger, err);
         }
 
         let mut select_idx: Option<usize> = None;
@@ -768,7 +883,7 @@ impl MysqlRustyApp {
 
         ui.columns(2, |cols| {
             // Left pane: Master list
-            cols[0].horizontal(|ui| {
+            cols[0].horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Database Accounts").strong());
                 if ui.small_button("Refresh").clicked() {
                     do_refresh = true;
@@ -779,23 +894,45 @@ impl MysqlRustyApp {
                 {
                     self.user_new_mode = true;
                     self.selected_user_idx = None;
+                    self.user_confirm_drop = None;
                     self.user_form_name.clear();
                     self.user_form_host = "%".to_string();
                     self.user_form_plugin = "caching_sha2_password".to_string();
                     self.user_form_password.clear();
-                    self.user_form_expire = false;
                     self.user_original_privs.clear();
                     self.user_edited_privs.clear();
                 }
                 if let Some(idx) = self.selected_user_idx
                     && let Some(u) = self.users_list.get(idx)
+                    && self.user_confirm_drop.is_none()
                     && ui
                         .add_enabled(!is_read_only, egui::Button::new("Delete").small())
                         .clicked()
                 {
-                    do_delete = Some((u.user.clone(), u.host.clone()));
+                    self.user_confirm_drop = Some((u.user.clone(), u.host.clone()));
                 }
             });
+            if let Some((drop_user, drop_host)) = self.user_confirm_drop.clone() {
+                cols[0].add_space(4.0);
+                pal.banner_frame(pal.danger_bg, pal.danger)
+                    .show(&mut cols[0], |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Drop `{drop_user}`@`{drop_host}`?"))
+                                    .small()
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                            if ui.add(pal.danger_button("Confirm Drop")).clicked() {
+                                do_delete = Some((drop_user, drop_host));
+                                self.user_confirm_drop = None;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.user_confirm_drop = None;
+                            }
+                        });
+                    });
+            }
             cols[0].separator();
             egui::ScrollArea::vertical()
                 .id_salt("users_master_list")
@@ -815,165 +952,175 @@ impl MysqlRustyApp {
                 });
 
             // Right pane: Details & Privileges
-            cols[1].heading(if self.user_new_mode {
-                "New User Account".to_string()
-            } else if !self.user_form_name.is_empty() {
-                format!("Account: {}@{}", self.user_form_name, self.user_form_host)
-            } else {
-                "Select a user account".to_string()
-            });
-            cols[1].separator();
-
-            egui::Grid::new("user_login_grid")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
+            egui::ScrollArea::vertical()
+                .id_salt("users_detail_scroll")
+                .auto_shrink([false, false])
                 .show(&mut cols[1], |ui| {
-                    ui.label("Username:");
-                    ui.add_enabled(
-                        self.user_new_mode && !is_read_only,
-                        egui::TextEdit::singleline(&mut self.user_form_name).desired_width(200.0),
-                    );
-                    ui.end_row();
+                    ui.heading(if self.user_new_mode {
+                        "New User Account".to_string()
+                    } else if !self.user_form_name.is_empty() {
+                        format!("Account: {}@{}", self.user_form_name, self.user_form_host)
+                    } else {
+                        "Select a user account".to_string()
+                    });
+                    ui.separator();
 
-                    ui.label("Host:");
-                    ui.add_enabled(
-                        self.user_new_mode && !is_read_only,
-                        egui::TextEdit::singleline(&mut self.user_form_host).desired_width(200.0),
-                    );
-                    ui.end_row();
+                    egui::Grid::new("user_login_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Username:");
+                            ui.add_enabled(
+                                self.user_new_mode && !is_read_only,
+                                egui::TextEdit::singleline(&mut self.user_form_name)
+                                    .desired_width(200.0),
+                            );
+                            ui.end_row();
 
-                    ui.label("Auth Plugin:");
-                    egui::ComboBox::from_id_salt("user_plugin_combo")
-                        .selected_text(&self.user_form_plugin)
-                        .show_ui(ui, |ui| {
-                            for p in ["caching_sha2_password", "mysql_native_password"] {
-                                ui.selectable_value(&mut self.user_form_plugin, p.to_string(), p);
-                            }
+                            ui.label("Host:");
+                            ui.add_enabled(
+                                self.user_new_mode && !is_read_only,
+                                egui::TextEdit::singleline(&mut self.user_form_host)
+                                    .desired_width(200.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Auth Plugin:");
+                            egui::ComboBox::from_id_salt("user_plugin_combo")
+                                .selected_text(&self.user_form_plugin)
+                                .show_ui(ui, |ui| {
+                                    for p in ["caching_sha2_password", "mysql_native_password"] {
+                                        ui.selectable_value(
+                                            &mut self.user_form_plugin,
+                                            p.to_string(),
+                                            p,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.user_form_password)
+                                    .password(true)
+                                    .desired_width(200.0),
+                            );
+                            ui.end_row();
                         });
-                    ui.end_row();
 
-                    ui.label("Password:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.user_form_password)
-                            .password(true)
-                            .desired_width(200.0),
-                    );
-                    ui.end_row();
-
-                    ui.label("Password Status:");
-                    ui.checkbox(&mut self.user_form_expire, "Expire password");
-                    ui.end_row();
-                });
-
-            cols[1].horizontal(|ui| {
-                if self.user_new_mode {
-                    if ui
-                        .add_enabled(
-                            !is_read_only && !self.user_form_name.trim().is_empty(),
-                            egui::Button::new("Create User"),
-                        )
-                        .clicked()
-                    {
-                        do_create = true;
-                    }
-                } else if self.selected_user_idx.is_some()
-                    && ui
-                        .add_enabled(
-                            !is_read_only && !self.user_form_password.is_empty(),
-                            egui::Button::new("Update Password"),
-                        )
-                        .clicked()
-                {
-                    do_update_pw = true;
-                }
-            });
-
-            if !self.user_new_mode && self.selected_user_idx.is_some() {
-                cols[1].separator();
-                cols[1].label(RichText::new("Administrative & Schema Privileges").strong());
-                let groups: &[(&str, &[&str])] = &[
-                    ("Data", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
-                    (
-                        "Structure",
-                        &[
-                            "CREATE",
-                            "ALTER",
-                            "DROP",
-                            "INDEX",
-                            "CREATE VIEW",
-                            "SHOW VIEW",
-                        ],
-                    ),
-                    (
-                        "Administration",
-                        &[
-                            "SUPER",
-                            "PROCESS",
-                            "RELOAD",
-                            "REPLICATION CLIENT",
-                            "SHOW DATABASES",
-                        ],
-                    ),
-                ];
-                for (group_name, privs) in groups {
-                    cols[1].label(RichText::new(*group_name).small().weak());
-                    cols[1].horizontal_wrapped(|ui| {
-                        for p in *privs {
-                            let mut checked = self.user_edited_privs.contains(*p);
+                    ui.horizontal(|ui| {
+                        if self.user_new_mode {
                             if ui
-                                .add_enabled(!is_read_only, egui::Checkbox::new(&mut checked, *p))
-                                .changed()
+                                .add_enabled(
+                                    !is_read_only && !self.user_form_name.trim().is_empty(),
+                                    egui::Button::new("Create User"),
+                                )
+                                .clicked()
                             {
-                                if checked {
-                                    self.user_edited_privs.insert((*p).to_string());
-                                } else {
-                                    self.user_edited_privs.remove(*p);
-                                }
+                                do_create = true;
                             }
+                        } else if self.selected_user_idx.is_some()
+                            && ui
+                                .add_enabled(
+                                    !is_read_only && !self.user_form_password.is_empty(),
+                                    egui::Button::new("Update Password"),
+                                )
+                                .clicked()
+                        {
+                            do_update_pw = true;
                         }
                     });
-                }
 
-                let mut grants: Vec<String> = self
-                    .user_edited_privs
-                    .difference(&self.user_original_privs)
-                    .cloned()
-                    .collect();
-                let mut revokes: Vec<String> = self
-                    .user_original_privs
-                    .difference(&self.user_edited_privs)
-                    .cloned()
-                    .collect();
-                grants.sort();
-                revokes.sort();
+                    if !self.user_new_mode && self.selected_user_idx.is_some() {
+                        ui.separator();
+                        ui.label(RichText::new("Administrative & Schema Privileges").strong());
+                        let groups: &[(&str, &[&str])] = &[
+                            ("Data", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
+                            (
+                                "Structure",
+                                &[
+                                    "CREATE",
+                                    "ALTER",
+                                    "DROP",
+                                    "INDEX",
+                                    "CREATE VIEW",
+                                    "SHOW VIEW",
+                                ],
+                            ),
+                            (
+                                "Administration",
+                                &[
+                                    "SUPER",
+                                    "PROCESS",
+                                    "RELOAD",
+                                    "REPLICATION CLIENT",
+                                    "SHOW DATABASES",
+                                ],
+                            ),
+                        ];
+                        for (group_name, privs) in groups {
+                            ui.label(RichText::new(*group_name).small().weak());
+                            ui.horizontal_wrapped(|ui| {
+                                for p in *privs {
+                                    let mut checked = self.user_edited_privs.contains(*p);
+                                    if ui
+                                        .add_enabled(
+                                            !is_read_only,
+                                            egui::Checkbox::new(&mut checked, *p),
+                                        )
+                                        .changed()
+                                    {
+                                        if checked {
+                                            self.user_edited_privs.insert((*p).to_string());
+                                        } else {
+                                            self.user_edited_privs.remove(*p);
+                                        }
+                                    }
+                                }
+                            });
+                        }
 
-                let preview = crate::db::build_grant_revoke_sql(
-                    &self.user_form_name,
-                    &self.user_form_host,
-                    "*.*",
-                    &grants,
-                    &revokes,
-                );
-                if !preview.is_empty() {
-                    cols[1].add_space(4.0);
-                    cols[1].label(RichText::new(preview.join(";\n")).monospace().small());
-                }
+                        let mut grants: Vec<String> = self
+                            .user_edited_privs
+                            .difference(&self.user_original_privs)
+                            .cloned()
+                            .collect();
+                        let mut revokes: Vec<String> = self
+                            .user_original_privs
+                            .difference(&self.user_edited_privs)
+                            .cloned()
+                            .collect();
+                        grants.sort();
+                        revokes.sort();
 
-                cols[1].horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !is_read_only && (!grants.is_empty() || !revokes.is_empty()),
-                            egui::Button::new("Apply Changes"),
-                        )
-                        .clicked()
-                    {
-                        do_apply_privs = true;
-                    }
-                    if ui.button("Revert").clicked() {
-                        self.user_edited_privs = self.user_original_privs.clone();
+                        let preview = crate::db::build_grant_revoke_sql(
+                            &self.user_form_name,
+                            &self.user_form_host,
+                            "*.*",
+                            &grants,
+                            &revokes,
+                        );
+                        if !preview.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(preview.join(";\n")).monospace().small());
+                        }
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !is_read_only && (!grants.is_empty() || !revokes.is_empty()),
+                                    egui::Button::new("Apply Changes"),
+                                )
+                                .clicked()
+                            {
+                                do_apply_privs = true;
+                            }
+                            if ui.button("Revert").clicked() {
+                                self.user_edited_privs = self.user_original_privs.clone();
+                            }
+                        });
                     }
                 });
-            }
         });
 
         if do_refresh {

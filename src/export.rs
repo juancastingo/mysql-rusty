@@ -12,7 +12,7 @@ pub fn to_csv_string(result: &QueryResult) -> Result<String> {
             .iter()
             .map(|c| match c {
                 CellValue::Null => String::new(),
-                other => other.display_text(),
+                other => other.export_text(),
             })
             .collect();
         wtr.write_record(&record)?;
@@ -31,7 +31,7 @@ pub fn to_json_string(result: &QueryResult) -> Result<String> {
                 CellValue::Integer(i) => Value::from(*i),
                 CellValue::Float(f) => Value::from(*f),
                 CellValue::Text(s) => Value::String(s.clone()),
-                CellValue::Bytes(_b) => Value::String(cell.display_text()),
+                CellValue::Bytes(_b) => Value::String(cell.export_text()),
             };
             obj.insert(col_name.clone(), val);
         }
@@ -51,19 +51,23 @@ pub(crate) fn sql_literal(c: &CellValue) -> String {
                 "NULL".to_string()
             }
         }
-        CellValue::Text(s) => format!(
-            "'{}'",
-            s.replace('\\', "\\\\")
-                .replace('\'', "''")
-                .replace('\0', "\\0")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        ),
-        CellValue::Bytes(b) => {
-            let hex: String = b.iter().map(|byte| format!("{byte:02X}")).collect();
-            format!("X'{hex}'")
-        }
+        CellValue::Text(s) => crate::dialect::Dialect::MySql.string_literal(s),
+        CellValue::Bytes(b) => crate::dialect::Dialect::MySql.bytes_literal(b),
     }
+}
+
+fn is_safe_sql_number(s: &str) -> bool {
+    if s.is_empty() || s.starts_with('+') {
+        return false;
+    }
+    let body = s.strip_prefix('-').unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    if body.starts_with('0') && body.len() > 1 && !body.starts_with("0.") {
+        return false;
+    }
+    s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok_and(|f| f.is_finite())
 }
 
 pub fn to_sql_inserts(result: &QueryResult, target_table: &str) -> String {
@@ -95,7 +99,10 @@ pub fn save_string_to_path(path: &Path, content: &str) -> Result<()> {
 
 /// Parses a CSV string into MySQL multi-row batch `INSERT INTO ... VALUES (...)` statement(s).
 pub fn parse_csv_to_batch_insert(table: &str, csv_content: &str) -> Result<String> {
-    let trimmed = csv_content.trim();
+    let trimmed = csv_content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(csv_content)
+        .trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("CSV content is empty."));
     }
@@ -117,29 +124,23 @@ pub fn parse_csv_to_batch_insert(table: &str, csv_content: &str) -> Result<Strin
         .collect::<Vec<_>>()
         .join(", ");
 
+    let col_count = headers.len();
     let mut value_rows = Vec::new();
     for result in reader.records() {
         let record = result?;
-        let mut row_vals = Vec::new();
-        for field in record.iter() {
-            let field_trimmed = field.trim();
+        let mut row_vals = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let field_trimmed = record.get(idx).map(|s| s.trim()).unwrap_or("");
             if field_trimmed.is_empty() || field_trimmed.eq_ignore_ascii_case("null") {
                 row_vals.push("NULL".to_string());
-            } else if field_trimmed.parse::<i64>().is_ok()
-                || (field_trimmed.parse::<f64>().is_ok_and(|f| f.is_finite())
-                    && !field_trimmed.starts_with('0'))
-                || field_trimmed == "0"
-                || (field_trimmed.starts_with("0.")
-                    && field_trimmed.parse::<f64>().is_ok_and(|f| f.is_finite()))
-            {
+            } else if is_safe_sql_number(field_trimmed) {
                 row_vals.push(field_trimmed.to_string());
             } else if field_trimmed.eq_ignore_ascii_case("true") {
                 row_vals.push("1".to_string());
             } else if field_trimmed.eq_ignore_ascii_case("false") {
                 row_vals.push("0".to_string());
             } else {
-                let escaped = field_trimmed.replace('\\', "\\\\").replace('\'', "''");
-                row_vals.push(format!("'{escaped}'"));
+                row_vals.push(crate::dialect::Dialect::MySql.string_literal(field_trimmed));
             }
         }
         value_rows.push(format!("  ({})", row_vals.join(", ")));
@@ -166,7 +167,10 @@ pub fn inspect_csv_content(
     csv_content: &str,
     max_samples: usize,
 ) -> Result<(Vec<String>, Vec<Vec<String>>, usize)> {
-    let trimmed = csv_content.trim();
+    let trimmed = csv_content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(csv_content)
+        .trim();
     if trimmed.is_empty() {
         return Err(anyhow::anyhow!("CSV file is empty."));
     }
@@ -222,7 +226,12 @@ pub fn generate_csv_import_sql(
 
     if create_table {
         let mut col_defs = Vec::new();
-        col_defs.push("  `id` INT AUTO_INCREMENT PRIMARY KEY".to_string());
+        let has_id_col = active_mappings
+            .iter()
+            .any(|(_, db_col)| db_col.trim().trim_matches('`').eq_ignore_ascii_case("id"));
+        if !has_id_col {
+            col_defs.push("  `id` INT AUTO_INCREMENT PRIMARY KEY".to_string());
+        }
         for (_, db_col) in &active_mappings {
             let q_col = crate::dialect::Dialect::MySql.quote_ident(db_col.trim_matches('`'));
             col_defs.push(format!("  {q_col} TEXT NULL"));
@@ -239,10 +248,14 @@ pub fn generate_csv_import_sql(
         .collect::<Vec<_>>()
         .join(", ");
 
+    let trimmed = csv_content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(csv_content)
+        .trim();
     let mut reader = csv::ReaderBuilder::new()
         .flexible(true)
         .trim(csv::Trim::All)
-        .from_reader(csv_content.trim().as_bytes());
+        .from_reader(trimmed.as_bytes());
 
     let mut value_rows = Vec::new();
     for result in reader.records() {
@@ -252,21 +265,14 @@ pub fn generate_csv_import_sql(
             let field_trimmed = rec.get(idx).map(|s| s.trim()).unwrap_or("");
             if field_trimmed.is_empty() || field_trimmed.eq_ignore_ascii_case("null") {
                 row_vals.push("NULL".to_string());
-            } else if field_trimmed.parse::<i64>().is_ok()
-                || (field_trimmed.parse::<f64>().is_ok_and(|f| f.is_finite())
-                    && !field_trimmed.starts_with('0'))
-                || field_trimmed == "0"
-                || (field_trimmed.starts_with("0.")
-                    && field_trimmed.parse::<f64>().is_ok_and(|f| f.is_finite()))
-            {
+            } else if is_safe_sql_number(field_trimmed) {
                 row_vals.push(field_trimmed.to_string());
             } else if field_trimmed.eq_ignore_ascii_case("true") {
                 row_vals.push("1".to_string());
             } else if field_trimmed.eq_ignore_ascii_case("false") {
                 row_vals.push("0".to_string());
             } else {
-                let escaped = field_trimmed.replace('\\', "\\\\").replace('\'', "''");
-                row_vals.push(format!("'{escaped}'"));
+                row_vals.push(crate::dialect::Dialect::MySql.string_literal(field_trimmed));
             }
         }
         value_rows.push(format!("  ({})", row_vals.join(", ")));
@@ -311,7 +317,7 @@ pub fn to_markdown_table(result: &QueryResult) -> String {
             .iter()
             .map(|c| match c {
                 CellValue::Null => "NULL".to_string(),
-                other => other.display_text().replace('|', "\\|").replace('\n', " "),
+                other => other.export_text().replace('|', "\\|").replace('\n', " "),
             })
             .collect();
         out.push_str(&vals.join(" | "));
@@ -457,18 +463,22 @@ pub fn format_column_as_sql_in(
             if cell.is_null() {
                 continue;
             }
-            let text = cell.display_text();
+            let text = cell.export_text();
             if !seen.insert(text.clone()) {
                 continue;
             }
-            if text.parse::<i64>().is_ok() || text.parse::<f64>().is_ok() {
+            if is_safe_sql_number(&text) {
                 vals.push(text);
             } else {
-                vals.push(format!("'{}'", text.replace('\'', "''")));
+                vals.push(crate::dialect::Dialect::MySql.string_literal(&text));
             }
         }
     }
-    format!("IN ({})", vals.join(", "))
+    if vals.is_empty() {
+        "IN (NULL)".to_string()
+    } else {
+        format!("IN ({})", vals.join(", "))
+    }
 }
 
 /// Formats all values from a specific column as a JavaScript/TypeScript array.
@@ -484,8 +494,8 @@ pub fn format_column_as_js_array(
                 vals.push("null".to_string());
                 continue;
             }
-            let text = cell.display_text();
-            if text.parse::<i64>().is_ok() || text.parse::<f64>().is_ok() {
+            let text = cell.export_text();
+            if is_safe_sql_number(&text) {
                 vals.push(text);
             } else {
                 vals.push(format!(
@@ -504,11 +514,17 @@ fn format_sql_cell_literal(cell: &CellValue) -> String {
     }
     match cell {
         CellValue::Integer(n) => n.to_string(),
-        CellValue::Float(f) => f.to_string(),
+        CellValue::Float(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "NULL".to_string()
+            }
+        }
         CellValue::Bytes(_) => sql_literal(cell),
         _ => {
             let text = cell.display_text();
-            if text.parse::<i64>().is_ok() || text.parse::<f64>().is_ok_and(|f| f.is_finite()) {
+            if is_safe_sql_number(&text) {
                 text
             } else {
                 let escaped = text.replace('\\', "\\\\").replace('\'', "''");
@@ -530,6 +546,7 @@ pub fn format_rows_as_json(result: &QueryResult, row_indices: &[usize]) -> Strin
             let val = match row.get(c_idx) {
                 None | Some(CellValue::Null) => Value::Null,
                 Some(CellValue::Integer(n)) => Value::Number((*n).into()),
+                Some(cell @ CellValue::Bytes(_)) => Value::String(cell.export_text()),
                 Some(cell) => Value::String(cell.display_text()),
             };
             map.insert(col.clone(), val);
@@ -624,6 +641,34 @@ pub fn format_rows_as_sql_update(
     stmts.join("\n")
 }
 
+pub(crate) fn format_sql_default_clause(
+    default_value: &str,
+    dialect: crate::dialect::Dialect,
+) -> String {
+    let val = default_value.trim();
+    if val.is_empty() {
+        return String::new();
+    }
+    let upper = val.to_ascii_uppercase();
+    if upper == "NULL"
+        || upper == "CURRENT_TIMESTAMP"
+        || upper == "CURRENT_DATE"
+        || upper == "CURRENT_TIME"
+        || upper == "TRUE"
+        || upper == "FALSE"
+        || upper.starts_with("CURRENT_TIMESTAMP(")
+        || upper.starts_with("NOW(")
+        || upper.starts_with("NEXT VALUE")
+        || upper.starts_with("NEXTVAL(")
+        || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        || is_safe_sql_number(val)
+    {
+        format!(" DEFAULT {val}")
+    } else {
+        format!(" DEFAULT {}", dialect.string_literal(val))
+    }
+}
+
 /// Generates a CREATE TABLE DDL string from `TableSchema`.
 pub fn format_table_create_ddl(schema: &TableSchema) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -633,7 +678,7 @@ pub fn format_table_create_ddl(schema: &TableSchema) -> String {
         let def_str = col
             .default_value
             .as_ref()
-            .map(|d| format!(" DEFAULT {d}"))
+            .map(|d| format_sql_default_clause(d, crate::dialect::Dialect::MySql))
             .unwrap_or_default();
         let extra = if col.extra.is_empty() {
             String::new()
@@ -641,11 +686,15 @@ pub fn format_table_create_ddl(schema: &TableSchema) -> String {
             format!(" {}", col.extra)
         };
         lines.push(format!(
-            "  `{}` {} {}{}{}",
-            col.name, col.data_type, null_str, def_str, extra
+            "  {} {} {}{}{}",
+            crate::dialect::Dialect::MySql.quote_ident(&col.name),
+            col.data_type,
+            null_str,
+            def_str,
+            extra
         ));
         if col.is_primary_key {
-            pks.push(format!("`{}`", col.name));
+            pks.push(crate::dialect::Dialect::MySql.quote_ident(&col.name));
         }
     }
     if !pks.is_empty() {
@@ -653,8 +702,11 @@ pub fn format_table_create_ddl(schema: &TableSchema) -> String {
     }
     for fk in &schema.foreign_keys {
         lines.push(format!(
-            "  CONSTRAINT `{}` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`)",
-            fk.constraint_name, fk.column_name, fk.referenced_table, fk.referenced_column
+            "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+            crate::dialect::Dialect::MySql.quote_ident(&fk.constraint_name),
+            crate::dialect::Dialect::MySql.quote_ident(&fk.column_name),
+            crate::dialect::Dialect::MySql.quote_ident(&fk.referenced_table),
+            crate::dialect::Dialect::MySql.quote_ident(&fk.referenced_column)
         ));
     }
     let engine = if schema.engine.is_empty() {
@@ -663,11 +715,118 @@ pub fn format_table_create_ddl(schema: &TableSchema) -> String {
         schema.engine.as_str()
     };
     format!(
-        "CREATE TABLE `{}` (\n{}\n) ENGINE={};",
-        schema.name,
+        "CREATE TABLE {} (\n{}\n) ENGINE={};",
+        crate::dialect::Dialect::MySql.quote_ident(&schema.name),
         lines.join(",\n"),
         engine
     )
+}
+
+/// Dialect-aware `CREATE TABLE` DDL including secondary indexes in deterministic order.
+pub fn format_table_create_ddl_with_dialect(
+    schema: &TableSchema,
+    dialect: crate::dialect::Dialect,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut pks: Vec<String> = Vec::new();
+    for col in &schema.columns {
+        let null_str = if col.is_nullable { "NULL" } else { "NOT NULL" };
+        let def_str = col
+            .default_value
+            .as_ref()
+            .map(|d| format_sql_default_clause(d, dialect))
+            .unwrap_or_default();
+        let extra = if col.extra.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", col.extra)
+        };
+        lines.push(format!(
+            "  {} {} {}{}{}",
+            dialect.quote_ident(&col.name),
+            col.data_type,
+            null_str,
+            def_str,
+            extra
+        ));
+        if col.is_primary_key {
+            pks.push(dialect.quote_ident(&col.name));
+        }
+    }
+    if !pks.is_empty() {
+        lines.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+    }
+    let mut grouped_indexes: std::collections::BTreeMap<&str, (bool, Vec<&str>)> =
+        std::collections::BTreeMap::new();
+    for idx in &schema.indexes {
+        if idx.index_name.eq_ignore_ascii_case("PRIMARY") {
+            continue;
+        }
+        let entry = grouped_indexes
+            .entry(idx.index_name.as_str())
+            .or_insert((!idx.non_unique, Vec::new()));
+        if !entry.1.contains(&idx.column_name.as_str()) {
+            entry.1.push(idx.column_name.as_str());
+        }
+    }
+    if dialect == crate::dialect::Dialect::MySql {
+        for (idx_name, (is_unique, cols)) in &grouped_indexes {
+            let u = if *is_unique { "UNIQUE " } else { "" };
+            let cols_str = cols
+                .iter()
+                .map(|c| dialect.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "  {u}KEY {} ({cols_str})",
+                dialect.quote_ident(idx_name)
+            ));
+        }
+    }
+    for fk in &schema.foreign_keys {
+        lines.push(format!(
+            "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+            dialect.quote_ident(&fk.constraint_name),
+            dialect.quote_ident(&fk.column_name),
+            dialect.quote_ident(&fk.referenced_table),
+            dialect.quote_ident(&fk.referenced_column)
+        ));
+    }
+    let mut out = if dialect == crate::dialect::Dialect::MySql {
+        let engine = if schema.engine.is_empty() {
+            "InnoDB"
+        } else {
+            schema.engine.as_str()
+        };
+        format!(
+            "CREATE TABLE {} (\n{}\n) ENGINE={};",
+            dialect.quote_ident(&schema.name),
+            lines.join(",\n"),
+            engine
+        )
+    } else {
+        format!(
+            "CREATE TABLE {} (\n{}\n);",
+            dialect.quote_ident(&schema.name),
+            lines.join(",\n")
+        )
+    };
+    if dialect != crate::dialect::Dialect::MySql {
+        for (idx_name, (is_unique, cols)) in grouped_indexes {
+            let u = if is_unique { "UNIQUE " } else { "" };
+            let cols_str = cols
+                .iter()
+                .map(|c| dialect.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "\nCREATE {u}INDEX {} ON {} ({cols_str});",
+                dialect.quote_ident(idx_name),
+                dialect.quote_ident(&schema.name)
+            ));
+        }
+    }
+    out
 }
 
 /// Generates a full SQL dump (optional DROP + CREATE TABLE + batched INSERTs) for a table.
@@ -767,6 +926,7 @@ mod tests {
         assert!(sql.contains("@example.com") || sql.contains("@testmail.org"));
 
         let q_res = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: "SELECT 1".to_string(),
             database: "test".to_string(),
             columns: vec!["id".to_string(), "status".to_string()],
@@ -793,6 +953,7 @@ mod tests {
         use crate::export::{format_column_as_js_array, format_column_as_sql_in};
 
         let result = QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: "SELECT id, name FROM users".to_string(),
             database: "demo".to_string(),
             columns: vec!["id".to_string(), "name".to_string()],

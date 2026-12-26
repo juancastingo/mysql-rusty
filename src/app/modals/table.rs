@@ -5,31 +5,50 @@ impl MysqlRustyApp {
         let Some(mut draft) = self.table_designer_draft.take() else {
             return;
         };
-        let mut keep_open = true;
+        let pal = self.effective_palette(ctx);
+        let dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or(crate::dialect::Dialect::MySql);
+        let mut keep_open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut action = TableDesignerAction::None;
 
         egui::Window::new("Visual Table Designer")
+            .id(egui::Id::unique("visual_table_designer_window"))
             .collapsible(false)
             .resizable(true)
             .default_size([740.0, 580.0])
             .open(&mut keep_open)
             .show(ctx, |ui| {
-                action = draft.render_editor(ui);
+                action = draft.render_editor(ui, &pal, dialect);
             });
 
         if !keep_open || action == TableDesignerAction::Close {
             self.table_designer_draft = None;
+            self.table_designer_db = None;
         } else {
             match action {
                 TableDesignerAction::ApplyDdl(ddl) => {
+                    let target_db = self.table_designer_db.take();
                     self.table_designer_draft = None;
+                    let prev_db = if let Some(db) =
+                        target_db.filter(|d| !d.is_empty() && d != &self.active_database)
+                    {
+                        Some(std::mem::replace(&mut self.active_database, db))
+                    } else {
+                        None
+                    };
                     self.execute_sql_in_current_tab(ddl, None);
-                    self.reload_active_schema();
+                    if let Some(prev) = prev_db {
+                        self.active_database = prev;
+                    }
                 }
                 TableDesignerAction::OpenInQueryTab(ddl) => {
                     self.table_designer_draft = None;
-                    let n = self.tabs.len() + 1;
-                    self.tabs.push(QueryTab::new(format!("DDL {n}"), ddl));
+                    self.table_designer_db = None;
+                    let title = self.next_query_tab_title_prefix("DDL");
+                    self.tabs.push(QueryTab::new(title, ddl));
                     self.active_tab_idx = self.tabs.len() - 1;
                 }
                 TableDesignerAction::None => {
@@ -47,16 +66,22 @@ impl MysqlRustyApp {
             return;
         };
         let pal = self.effective_palette(ctx);
-        let mut open = true;
+        let dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or(crate::dialect::Dialect::MySql);
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut sql_to_run: Option<String> = None;
         let mut close_now = false;
 
         egui::Window::new(format!("Table Actions: `{table_name}`"))
+            .id(egui::Id::unique("table_actions_modal_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(400.0)
+            .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(RichText::new("Duplicate Table").strong());
                 ui.horizontal(|ui| {
@@ -64,34 +89,72 @@ impl MysqlRustyApp {
                     ui.text_edit_singleline(&mut new_name);
                 });
                 ui.add_space(4.0);
-                let has_name = !new_name.trim().is_empty();
-                ui.horizontal(|ui| {
+                let target_raw = new_name.trim();
+                let has_name = !target_raw.is_empty();
+                let src_ref = if dialect == crate::dialect::Dialect::Sqlite {
+                    dialect.quote_ident(&table_name)
+                } else {
+                    dialect.quote_qualified(&db_name, &table_name)
+                };
+                let dst_ref = if dialect == crate::dialect::Dialect::Sqlite {
+                    dialect.quote_ident(target_raw)
+                } else {
+                    dialect.quote_qualified(&db_name, target_raw)
+                };
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(has_name, egui::Button::new("Duplicate Structure Only"))
                         .clicked()
                     {
-                        sql_to_run = Some(format!(
-                            "CREATE TABLE `{db_name}`.`{}` LIKE `{db_name}`.`{table_name}`;",
-                            new_name.trim()
-                        ));
+                        sql_to_run = Some(match dialect {
+                            crate::dialect::Dialect::MySql => {
+                                format!("CREATE TABLE {dst_ref} LIKE {src_ref};")
+                            }
+                            crate::dialect::Dialect::Postgres => {
+                                format!("CREATE TABLE {dst_ref} (LIKE {src_ref} INCLUDING ALL);")
+                            }
+                            crate::dialect::Dialect::Sqlite => {
+                                format!("CREATE TABLE {dst_ref} AS SELECT * FROM {src_ref} WHERE 1 = 0;")
+                            }
+                        });
                         close_now = true;
                     }
                     if ui
                         .add_enabled(has_name, pal.primary_button("Duplicate Structure + Data"))
                         .clicked()
                     {
-                        let target = new_name.trim();
-                        sql_to_run = Some(format!(
-                            "CREATE TABLE `{db_name}`.`{target}` LIKE `{db_name}`.`{table_name}`;\nINSERT INTO `{db_name}`.`{target}` SELECT * FROM `{db_name}`.`{table_name}`;"
-                        ));
+                        sql_to_run = Some(match dialect {
+                            crate::dialect::Dialect::MySql => {
+                                format!(
+                                    "CREATE TABLE {dst_ref} LIKE {src_ref};\nINSERT INTO {dst_ref} SELECT * FROM {src_ref};"
+                                )
+                            }
+                            crate::dialect::Dialect::Postgres => {
+                                format!(
+                                    "CREATE TABLE {dst_ref} (LIKE {src_ref} INCLUDING ALL);\nINSERT INTO {dst_ref} SELECT * FROM {src_ref};"
+                                )
+                            }
+                            crate::dialect::Dialect::Sqlite => {
+                                format!("CREATE TABLE {dst_ref} AS SELECT * FROM {src_ref};")
+                            }
+                        });
                         close_now = true;
                     }
                 });
                 ui.separator();
                 ui.label(RichText::new("Danger Zone").strong().color(pal.danger));
                 ui.add_space(2.0);
-                if ui.add(pal.danger_button("Truncate Table")).clicked() {
-                    sql_to_run = Some(format!("TRUNCATE TABLE `{db_name}`.`{table_name}`;"));
+                let truncate_label = if dialect == crate::dialect::Dialect::Sqlite {
+                    "Delete All Rows"
+                } else {
+                    "Truncate Table"
+                };
+                if ui.add(pal.danger_button(truncate_label)).clicked() {
+                    sql_to_run = Some(if dialect == crate::dialect::Dialect::Sqlite {
+                        format!("DELETE FROM {src_ref};")
+                    } else {
+                        format!("TRUNCATE TABLE {src_ref};")
+                    });
                     close_now = true;
                 }
             });
@@ -115,9 +178,15 @@ impl MysqlRustyApp {
             return;
         };
         let pal = self.effective_palette(ctx);
-        let mut open = true;
+        let dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or(crate::dialect::Dialect::MySql);
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
         egui::Window::new(format!("Table Info: `{db_name}`.`{}`", tbl.name))
+            .id(egui::Id::unique("table_info_modal_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -151,7 +220,7 @@ impl MysqlRustyApp {
                             for col in &tbl.columns {
                                 ui.horizontal(|ui| {
                                     if col.is_primary_key {
-                                        pal.badge(ui, "PK", pal.warning_bg, pal.warning);
+                                        pal.badge(ui, "PK", pal.warning, pal.warning_bg);
                                     }
                                     ui.label(RichText::new(&col.name).strong());
                                     ui.label(
@@ -189,14 +258,15 @@ impl MysqlRustyApp {
                             }
                         }
                         _ => {
-                            let mut ddl = format_table_create_ddl(&tbl);
+                            let ddl =
+                                crate::export::format_table_create_ddl_with_dialect(&tbl, dialect);
                             ui.horizontal(|ui| {
                                 if ui.small_button("Copy DDL").clicked() {
                                     ui.ctx().copy_text(ddl.clone());
                                 }
                             });
                             ui.add(
-                                egui::TextEdit::multiline(&mut ddl)
+                                egui::TextEdit::multiline(&mut ddl.as_str())
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(f32::INFINITY),
                             );
@@ -216,7 +286,7 @@ impl MysqlRustyApp {
         let Some(state) = self.routine_call_modal.as_mut() else {
             return;
         };
-        let mut open = true;
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut cancel_clicked = false;
         let mut execute_sql: Option<String> = None;
 
@@ -224,43 +294,51 @@ impl MysqlRustyApp {
             "Execute Procedure — `{}`.`{}`",
             state.db, state.routine_name
         ))
+        .id(egui::Id::unique("routine_call_modal_window"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(440.0)
+        .default_width(460.0)
         .show(ctx, |ui| {
-            if state.params.is_empty() {
-                ui.label("This procedure takes no parameters.");
-            } else {
-                egui::Grid::new("routine_params_grid")
-                    .num_columns(3)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        for (idx, p) in state.params.iter().enumerate() {
-                            ui.label(
-                                RichText::new(format!("[{}] {}", p.mode, p.name))
-                                    .monospace()
-                                    .strong(),
-                            );
-                            ui.label(RichText::new(&p.data_type).small().color(pal.muted_text));
-                            if p.mode.eq_ignore_ascii_case("OUT") {
-                                ui.label(
-                                    RichText::new("(OUT variable)")
-                                        .small()
-                                        .color(pal.muted_text),
-                                );
-                            } else if let Some(buf) = state.arg_values.get_mut(idx) {
-                                ui.add(
-                                    egui::TextEdit::singleline(buf)
-                                        .hint_text("e.g. 42 or 'text' or NULL")
-                                        .desired_width(180.0),
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("routine_call_scroll")
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    if state.params.is_empty() {
+                        ui.label("This procedure takes no parameters.");
+                    } else {
+                        egui::Grid::new("routine_params_grid")
+                            .num_columns(3)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                for (idx, p) in state.params.iter().enumerate() {
+                                    ui.label(
+                                        RichText::new(format!("[{}] {}", p.mode, p.name))
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(&p.data_type).small().color(pal.muted_text),
+                                    );
+                                    if p.mode.eq_ignore_ascii_case("OUT") {
+                                        ui.label(
+                                            RichText::new("(OUT variable)")
+                                                .small()
+                                                .color(pal.muted_text),
+                                        );
+                                    } else if let Some(buf) = state.arg_values.get_mut(idx) {
+                                        ui.add(
+                                            egui::TextEdit::singleline(buf)
+                                                .hint_text("e.g. 42 or 'text' or NULL")
+                                                .desired_width(180.0),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
             ui.separator();
             let preview = crate::db::generate_routine_call_sql(
                 &state.routine_name,
@@ -286,8 +364,8 @@ impl MysqlRustyApp {
 
         if let Some(sql) = execute_sql {
             self.routine_call_modal = None;
-            let n = self.tabs.len() + 1;
-            self.tabs.push(QueryTab::new(format!("Call {n}"), sql));
+            let title = self.next_query_tab_title_prefix("Call");
+            self.tabs.push(QueryTab::new(title, sql));
             self.active_tab_idx = self.tabs.len() - 1;
             self.execute_current_tab_query(None);
         } else if !open || cancel_clicked {

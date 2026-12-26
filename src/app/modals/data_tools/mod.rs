@@ -8,7 +8,7 @@ mod schema_diff;
 mod sql_dump;
 
 impl MysqlRustyApp {
-    fn diff_server_options(&self) -> Vec<(Option<usize>, String)> {
+    fn diff_server_options(&self) -> Vec<(Option<Uuid>, String)> {
         if self.open_workspaces.is_empty() {
             if self.active_session.is_some() {
                 vec![(None, "Active Server".to_string())]
@@ -18,42 +18,41 @@ impl MysqlRustyApp {
         } else {
             self.open_workspaces
                 .iter()
-                .enumerate()
-                .map(|(i, ws)| (Some(i), ws.title.clone()))
+                .map(|ws| (Some(ws.id), ws.title.clone()))
                 .collect()
         }
     }
 
-    fn diff_server_label(&self, ws_idx: Option<usize>) -> String {
-        let resolved = ws_idx.or(self.active_workspace_idx);
-        if let Some(idx) = resolved
-            && let Some(ws) = self.open_workspaces.get(idx)
+    fn diff_server_label(&self, ws_id: Option<Uuid>) -> String {
+        let resolved = ws_id.or_else(|| self.active_workspace_id());
+        if let Some(id) = resolved
+            && let Some(ws) = self.open_workspaces.iter().find(|w| w.id == id)
         {
             return ws.title.clone();
         }
         "Active Server".to_string()
     }
 
-    fn diff_server_databases(&self, ws_idx: Option<usize>) -> Vec<String> {
-        let resolved = ws_idx.or(self.active_workspace_idx);
-        if resolved == self.active_workspace_idx {
+    fn diff_server_databases(&self, ws_id: Option<Uuid>) -> Vec<String> {
+        let resolved = ws_id.or_else(|| self.active_workspace_id());
+        if resolved == self.active_workspace_id() {
             return self.databases.clone();
         }
-        if let Some(idx) = resolved
-            && let Some(ws) = self.open_workspaces.get(idx)
+        if let Some(id) = resolved
+            && let Some(ws) = self.open_workspaces.iter().find(|w| w.id == id)
         {
             return ws.databases.clone();
         }
         self.databases.clone()
     }
 
-    fn diff_server_active_db(&self, ws_idx: Option<usize>) -> String {
-        let resolved = ws_idx.or(self.active_workspace_idx);
-        if resolved == self.active_workspace_idx {
+    fn diff_server_active_db(&self, ws_id: Option<Uuid>) -> String {
+        let resolved = ws_id.or_else(|| self.active_workspace_id());
+        if resolved == self.active_workspace_id() {
             return self.active_database.clone();
         }
-        if let Some(idx) = resolved
-            && let Some(ws) = self.open_workspaces.get(idx)
+        if let Some(id) = resolved
+            && let Some(ws) = self.open_workspaces.iter().find(|w| w.id == id)
         {
             return ws.active_database.clone();
         }
@@ -62,32 +61,39 @@ impl MysqlRustyApp {
 
     pub(crate) fn diff_server_schema(
         &self,
-        ws_idx: Option<usize>,
+        ws_id: Option<Uuid>,
         db: &str,
     ) -> Option<&DatabaseSchema> {
-        let resolved = ws_idx.or(self.active_workspace_idx);
-        if resolved == self.active_workspace_idx {
+        let resolved = ws_id.or_else(|| self.active_workspace_id());
+        if resolved == self.active_workspace_id() {
             return self.schemas.get(db).map(|s| s.as_ref());
         }
-        if let Some(idx) = resolved
-            && let Some(ws) = self.open_workspaces.get(idx)
+        if let Some(id) = resolved
+            && let Some(ws) = self.open_workspaces.iter().find(|w| w.id == id)
         {
             return ws.schemas.get(db).map(|s| s.as_ref());
         }
         None
     }
 
-    fn diff_server_session(&self, ws_idx: Option<usize>) -> Option<Arc<ActiveSession>> {
-        let resolved = ws_idx.or(self.active_workspace_idx);
-        if resolved == self.active_workspace_idx {
+    fn diff_server_session(&self, ws_id: Option<Uuid>) -> Option<Arc<ActiveSession>> {
+        let resolved = ws_id.or_else(|| self.active_workspace_id());
+        if resolved == self.active_workspace_id() {
             return self.active_session.clone();
         }
-        if let Some(idx) = resolved
-            && let Some(ws) = self.open_workspaces.get(idx)
+        if let Some(id) = resolved
+            && let Some(ws) = self.open_workspaces.iter().find(|w| w.id == id)
         {
             return Some(ws.session.clone());
         }
-        self.active_session.clone()
+        None
+    }
+
+    pub(crate) fn diff_server_dialect(&self, ws_id: Option<Uuid>) -> crate::dialect::Dialect {
+        self.diff_server_session(ws_id)
+            .map(|s| s.dialect())
+            .or_else(|| self.diff_server_profile(ws_id).map(|p| p.dialect))
+            .unwrap_or_default()
     }
 
     pub(crate) fn diff_included_table_set(
@@ -109,8 +115,8 @@ impl MysqlRustyApp {
         included
     }
 
-    pub(crate) fn spawn_load_workspace_schema(&mut self, ws_idx: Option<usize>, db: String) {
-        let Some(session) = self.diff_server_session(ws_idx) else {
+    pub(crate) fn spawn_load_workspace_schema(&mut self, ws_id: Option<Uuid>, db: String) {
+        let Some(session) = self.diff_server_session(ws_id) else {
             return;
         };
         if db.trim().is_empty() {
@@ -124,66 +130,85 @@ impl MysqlRustyApp {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::WorkspaceSchemaLoaded {
-                ws_idx,
+                ws_id,
                 db,
                 schema: res,
             });
         });
     }
 
-    fn diff_server_profile(&self, ws_idx: Option<usize>) -> Option<&ConnectionProfile> {
-        let resolved = ws_idx.or(self.active_workspace_idx);
-        let profile_id = if let Some(idx) = resolved
-            && let Some(ws) = self.open_workspaces.get(idx)
+    fn diff_server_profile(&self, ws_id: Option<Uuid>) -> Option<&ConnectionProfile> {
+        let resolved = ws_id.or_else(|| self.active_workspace_id());
+        let profile_id = if let Some(id) = resolved
+            && let Some(ws) = self.open_workspaces.iter().find(|w| w.id == id)
         {
             Some(ws.profile_id.as_str())
-        } else {
+        } else if ws_id.is_none() {
             self.active_profile_id.as_deref()
+        } else {
+            None
         }?;
         self.config.connections.iter().find(|c| c.id == profile_id)
+    }
+
+    pub(crate) fn is_profile_local(prof: Option<&ConnectionProfile>, srv_label: &str) -> bool {
+        if let Some(p) = prof {
+            let host = p
+                .host
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            return p.is_demo
+                || p.dialect == crate::dialect::Dialect::Sqlite
+                || host == "localhost"
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host.ends_with(".local")
+                || p.name.to_ascii_lowercase().contains("local");
+        }
+        srv_label.to_ascii_lowercase().contains("local")
     }
 
     #[allow(clippy::too_many_arguments)]
     fn open_db_sync_confirm(
         &mut self,
         title: impl Into<String>,
-        src_ws_idx: Option<usize>,
+        src_ws_id: Option<Uuid>,
         src_db: &str,
-        tgt_ws_idx: Option<usize>,
+        tgt_ws_id: Option<Uuid>,
         tgt_db: &str,
         extra_scope: Option<&str>,
         sql: String,
         reload_target_schema: bool,
     ) {
-        let stmts: Vec<String> = split_sql_statements(&sql)
-            .into_iter()
-            .filter(|s| {
-                s.lines().any(|line| {
-                    let t = line.trim();
-                    !t.is_empty() && !t.starts_with("--")
-                })
+        let tgt_dialect = self.diff_server_dialect(tgt_ws_id);
+        let stmts: Vec<String> = crate::sql_reader::SqlStatementReader::with_dialect(
+            std::io::Cursor::new(sql.as_bytes()),
+            tgt_dialect,
+        )
+        .filter_map(Result::ok)
+        .filter(|s| {
+            s.lines().any(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with("--")
             })
-            .collect();
+        })
+        .collect();
         if stmts.is_empty() {
             self.status_banner = "No executable SQL statements to sync.".to_string();
             return;
         }
 
-        let src_srv = self.diff_server_label(src_ws_idx);
-        let tgt_srv = self.diff_server_label(tgt_ws_idx);
+        let src_srv = self.diff_server_label(src_ws_id);
+        let tgt_srv = self.diff_server_label(tgt_ws_id);
         let suffix = extra_scope.map(|s| format!(" ({s})")).unwrap_or_default();
         let source_label = format!("{src_srv} / {src_db}{suffix}");
         let target_label = format!("{tgt_srv} / {tgt_db}{suffix}");
 
-        let tgt_prof = self.diff_server_profile(tgt_ws_idx);
+        let tgt_prof = self.diff_server_profile(tgt_ws_id);
         let target_is_prod = tgt_prof.is_some_and(|p| p.environment == Environment::Production);
         let target_is_read_only = tgt_prof.is_some_and(|p| p.read_only);
-        let target_is_local = tgt_srv.to_ascii_lowercase().contains("local")
-            || tgt_prof.is_some_and(|p| {
-                p.is_demo
-                    || p.name.to_ascii_lowercase().contains("local")
-                    || p.host.to_ascii_lowercase().contains("localhost")
-            });
+        let target_is_local = Self::is_profile_local(tgt_prof, &tgt_srv);
 
         self.db_sync_confirm_checked = false;
         self.db_sync_running = false;
@@ -192,7 +217,7 @@ impl MysqlRustyApp {
             title: title.into(),
             source_label,
             target_label,
-            target_ws_idx: tgt_ws_idx,
+            target_ws_id: tgt_ws_id,
             target_db: tgt_db.to_string(),
             target_is_prod,
             target_is_read_only,

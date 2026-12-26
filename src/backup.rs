@@ -76,6 +76,26 @@ fn quote_ident(ident: &str) -> String {
     crate::dialect::Dialect::MySql.quote_ident(ident)
 }
 
+#[derive(Debug)]
+struct BackupCancelledError;
+
+impl std::fmt::Display for BackupCancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Backup cancelled")
+    }
+}
+
+impl std::error::Error for BackupCancelledError {}
+
+fn backup_tmp_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "backup.sql".into());
+    name.push(".tmp");
+    path.with_file_name(name)
+}
+
 pub async fn run_backup(
     session: Arc<ActiveSession>,
     opts: BackupOptions,
@@ -83,20 +103,27 @@ pub async fn run_backup(
     cancel: Arc<AtomicBool>,
     progress: impl Fn(BackupProgress) + Send + 'static,
 ) -> Result<()> {
-    let res = run_backup_inner(&session, &opts, &path, &cancel, &progress).await;
+    let tmp_path = backup_tmp_path(&path);
+    let res = run_backup_inner(&session, &opts, &tmp_path, &cancel, &progress).await;
     match res {
         Ok(true) => {
+            if let Err(e) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                let msg = format!("Failed to finalize backup file: {e}");
+                progress(BackupProgress::Failed(msg.clone()));
+                return Err(e.into());
+            }
             let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             progress(BackupProgress::Done { path, bytes });
             Ok(())
         }
         Ok(false) => {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&tmp_path);
             progress(BackupProgress::Cancelled);
             Ok(())
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&tmp_path);
             let msg = format!("{e:#}");
             progress(BackupProgress::Failed(msg.clone()));
             Err(e)
@@ -107,14 +134,16 @@ pub async fn run_backup(
 async fn run_backup_inner(
     session: &ActiveSession,
     opts: &BackupOptions,
-    path: &PathBuf,
+    tmp_path: &std::path::Path,
     cancel: &AtomicBool,
     progress: &impl Fn(BackupProgress),
 ) -> Result<bool> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = tmp_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
-    let file = File::create(path)?;
+    let file = File::create(tmp_path)?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
     let version = session
@@ -123,6 +152,29 @@ async fn run_backup_inner(
         .unwrap_or_else(|_| "unknown".to_string());
     let timestamp = chrono::Utc::now().to_rfc3339();
     writer.write_all(format_backup_header(&version, &opts.database, &timestamp).as_bytes())?;
+
+    let generated_cols_by_table: std::collections::HashMap<
+        String,
+        std::collections::HashSet<String>,
+    > = match session.introspect_database(&opts.database).await {
+        Ok(schema) => schema
+            .tables
+            .into_iter()
+            .map(|t| {
+                let gen_cols = t
+                    .columns
+                    .into_iter()
+                    .filter(|c| {
+                        let extra = c.extra.to_ascii_uppercase();
+                        extra.contains("GENERATED")
+                    })
+                    .map(|c| c.name.to_ascii_lowercase())
+                    .collect();
+                (t.name.to_ascii_lowercase(), gen_cols)
+            })
+            .collect(),
+        Err(_) => std::collections::HashMap::new(),
+    };
 
     let objects = session.list_objects(&opts.database).await?;
     let tables: Vec<String> = if opts.tables.is_empty() {
@@ -153,28 +205,43 @@ async fn run_backup_inner(
             let batch_size = opts.batch_rows.max(1);
             let mut total_rows = 0u64;
             let table_name = table.clone();
-            let mut cached_col_list: Option<String> = None;
+            let gen_set = generated_cols_by_table.get(&table.to_ascii_lowercase());
+            let mut cached_keep_indices: Option<(Vec<usize>, String)> = None;
             let result = session
                 .stream_rows(&opts.database, table, batch_size, |cols, rows| {
                     if cancel.load(Ordering::Relaxed) {
-                        return Err(anyhow::anyhow!("__CANCELLED__"));
+                        return Err(anyhow::Error::new(BackupCancelledError));
                     }
                     if rows.is_empty() {
                         return Ok(());
                     }
-                    let col_list = cached_col_list.get_or_insert_with(|| {
-                        cols.iter()
-                            .map(|c| quote_ident(c))
+                    let (keep_indices, col_list) = cached_keep_indices.get_or_insert_with(|| {
+                        let idxs: Vec<usize> = cols
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| {
+                                !gen_set.is_some_and(|s| s.contains(&c.to_ascii_lowercase()))
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        let list = idxs
+                            .iter()
+                            .map(|&i| quote_ident(&cols[i]))
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join(", ");
+                        (idxs, list)
                     });
+                    if keep_indices.is_empty() {
+                        return Ok(());
+                    }
                     writeln!(writer, "INSERT INTO {q_table} ({col_list}) VALUES")?;
                     for (r_idx, row) in rows.iter().enumerate() {
                         write!(writer, "  (")?;
-                        for (c_idx, cell) in row.iter().enumerate() {
-                            if c_idx > 0 {
+                        for (pos, &c_idx) in keep_indices.iter().enumerate() {
+                            if pos > 0 {
                                 write!(writer, ", ")?;
                             }
+                            let cell = row.get(c_idx).unwrap_or(&crate::db::CellValue::Null);
                             write!(writer, "{}", sql_literal(cell))?;
                         }
                         if r_idx + 1 == rows.len() {
@@ -194,7 +261,7 @@ async fn run_backup_inner(
 
             match result {
                 Ok(()) => {}
-                Err(e) if e.to_string().contains("__CANCELLED__") => return Ok(false),
+                Err(e) if e.downcast_ref::<BackupCancelledError>().is_some() => return Ok(false),
                 Err(e) => return Err(e),
             }
             writeln!(writer)?;
@@ -262,6 +329,7 @@ async fn run_backup_inner(
 
     writer.write_all(format_backup_footer().as_bytes())?;
     writer.flush()?;
+    writer.get_ref().sync_all()?;
     Ok(true)
 }
 
@@ -306,6 +374,12 @@ pub async fn run_sql_file(
     cancel: Arc<AtomicBool>,
     progress: impl Fn(RestoreProgress) + Send + 'static,
 ) -> Result<()> {
+    if session.is_read_only() {
+        let msg = "Restore blocked: connection is in Read-Only mode.".to_string();
+        progress(RestoreProgress::Failed(msg.clone()));
+        return Err(anyhow::anyhow!(msg));
+    }
+
     let bytes_total = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let file = match File::open(&path) {
         Ok(f) => f,
@@ -325,7 +399,10 @@ pub async fn run_sql_file(
         }
     };
 
-    let mut reader = SqlStatementReader::new(BufReader::with_capacity(64 * 1024, file));
+    let mut reader = SqlStatementReader::with_dialect(
+        BufReader::with_capacity(64 * 1024, file),
+        session.dialect(),
+    );
     let mut statements_ok = 0u64;
     let mut statements_failed = 0u64;
     let mut last_tick = Instant::now();

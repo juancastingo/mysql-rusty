@@ -3,10 +3,6 @@ use crate::export::sql_literal;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
-fn sql_str(s: &str) -> String {
-    sql_literal(&CellValue::Text(s.to_string()))
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockFieldType {
     AutoIncrementSkip,
@@ -87,12 +83,65 @@ pub fn parse_enum_values(column_type: &str) -> Option<Vec<String>> {
         return None;
     }
     let inner = &column_type[open + 1..close];
-    let vals: Vec<String> = inner
-        .split(',')
-        .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut vals = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() || ch == ',' {
+            chars.next();
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            chars.next();
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        val.push(next);
+                    }
+                } else if c == quote {
+                    if chars.peek() == Some(&quote) {
+                        chars.next();
+                        val.push(quote);
+                    } else {
+                        break;
+                    }
+                } else {
+                    val.push(c);
+                }
+            }
+            if !val.is_empty() {
+                vals.push(val);
+            }
+        } else {
+            let mut val = String::new();
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                val.push(c);
+                chars.next();
+            }
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                vals.push(trimmed.to_string());
+            }
+        }
+    }
     if vals.is_empty() { None } else { Some(vals) }
+}
+
+fn normalize_base_type(data_type: &str) -> String {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let no_parens = lower
+        .split_once('(')
+        .map(|(prefix, _)| prefix.trim())
+        .unwrap_or(lower.as_str());
+    no_parens
+        .split_whitespace()
+        .next()
+        .unwrap_or(no_parens)
+        .to_string()
 }
 
 pub fn infer_field_type(col: &ColumnInfo, fk_cols: &HashSet<String>) -> MockFieldType {
@@ -107,50 +156,47 @@ pub fn infer_field_type(col: &ColumnInfo, fk_cols: &HashSet<String>) -> MockFiel
     }
 
     let name = col.name.to_ascii_lowercase();
-    let dtype = col.data_type.to_ascii_lowercase();
-    let ctype = dtype.as_str();
+    let dtype = col.data_type.trim().to_ascii_lowercase();
+    let base = normalize_base_type(&dtype);
+    let is_text = matches!(
+        base.as_str(),
+        "varchar" | "char" | "text" | "tinytext" | "mediumtext" | "longtext" | "citext" | "uuid"
+    ) || dtype.contains("character varying");
+    let is_bool = dtype == "tinyint(1)" || matches!(base.as_str(), "boolean" | "bool");
+    let is_int = matches!(
+        base.as_str(),
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "serial"
+            | "bigserial"
+    );
+    let is_decimal = matches!(
+        base.as_str(),
+        "decimal" | "numeric" | "float" | "double" | "real" | "float4" | "float8"
+    );
+    let is_date = base == "date";
+    let is_datetime = matches!(base.as_str(), "datetime" | "timestamp" | "timestamptz");
 
-    if name.contains("email") || name.contains("e_mail") {
-        return MockFieldType::Email;
-    }
-    if name.contains("phone") || name.contains("mobile") || name.contains("tel") {
-        return MockFieldType::Phone;
-    }
-    if name.contains("uuid") || name.contains("guid") {
-        return MockFieldType::UuidV4;
-    }
-    if name.contains("username") || name.contains("user_name") || name == "handle" {
-        return MockFieldType::Username;
-    }
-    if name == "name" || name.contains("full_name") || name.contains("first_name") {
-        return MockFieldType::FullName;
-    }
-    if name.contains("city") {
-        return MockFieldType::City;
-    }
-    if name.contains("country") {
-        return MockFieldType::Country;
-    }
-    if name.contains("company") || name.contains("org") {
-        return MockFieldType::Company;
-    }
-    if ctype == "tinyint(1)" || dtype == "boolean" || dtype == "bool" || name.starts_with("is_") {
+    if is_bool {
         return MockFieldType::Boolean;
     }
-    if dtype == "date" || name == "birth_date" || name == "dob" {
+    if is_date {
         return MockFieldType::Date;
     }
-    if dtype == "datetime"
-        || dtype == "timestamp"
-        || name.ends_with("_at")
-        || name.contains("timestamp")
-    {
+    if is_datetime {
         return MockFieldType::DateTime;
     }
-    if matches!(
-        dtype.as_str(),
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-    ) {
+    if is_int {
+        if name.starts_with("is_") || name.starts_with("has_") {
+            return MockFieldType::Boolean;
+        }
         if name.contains("age") {
             return MockFieldType::IntegerRange(18, 85);
         }
@@ -159,15 +205,47 @@ pub fn infer_field_type(col: &ColumnInfo, fk_cols: &HashSet<String>) -> MockFiel
         }
         return MockFieldType::IntegerRange(1, 10_000);
     }
-    if matches!(dtype.as_str(), "decimal" | "numeric" | "float" | "double") {
+    if is_decimal {
         return MockFieldType::DecimalRange(5.0, 999.99);
     }
-    if name == "status" {
-        return MockFieldType::EnumPick(vec![
-            "active".to_string(),
-            "pending".to_string(),
-            "completed".to_string(),
-        ]);
+    if is_text || base.is_empty() {
+        if name.contains("email") || name.contains("e_mail") {
+            return MockFieldType::Email;
+        }
+        if name.contains("phone") || name.contains("mobile") || name.contains("tel") {
+            return MockFieldType::Phone;
+        }
+        if name.contains("uuid") || name.contains("guid") || base == "uuid" {
+            return MockFieldType::UuidV4;
+        }
+        if name.contains("username") || name.contains("user_name") || name == "handle" {
+            return MockFieldType::Username;
+        }
+        if name == "name" || name.contains("full_name") || name.contains("first_name") {
+            return MockFieldType::FullName;
+        }
+        if name.contains("city") {
+            return MockFieldType::City;
+        }
+        if name.contains("country") {
+            return MockFieldType::Country;
+        }
+        if name.contains("company") || name.contains("org") {
+            return MockFieldType::Company;
+        }
+        if name == "status" {
+            return MockFieldType::EnumPick(vec![
+                "active".to_string(),
+                "pending".to_string(),
+                "completed".to_string(),
+            ]);
+        }
+        if name == "birth_date" || name == "dob" {
+            return MockFieldType::Date;
+        }
+        if name.ends_with("_at") || name.contains("timestamp") {
+            return MockFieldType::DateTime;
+        }
     }
     MockFieldType::LoremSentence
 }
@@ -255,7 +333,9 @@ fn generate_cell_sql(
     row_idx: usize,
     rng: &mut Lcg,
     fk_samples: &HashMap<String, Vec<String>>,
+    dialect: crate::dialect::Dialect,
 ) -> String {
+    let qstr = |s: &str| dialect.string_literal(s);
     match strategy {
         MockFieldType::AutoIncrementSkip => unreachable!("skipped before cell gen"),
         MockFieldType::Null => "NULL".to_string(),
@@ -271,31 +351,31 @@ fn generate_cell_sql(
         }
         MockFieldType::FullName => {
             let full = format!("{} {}", rng.pick(FIRST_NAMES), rng.pick(LAST_NAMES));
-            sql_str(&full)
+            qstr(&full)
         }
         MockFieldType::Email => {
             let first = rng.pick(FIRST_NAMES).to_ascii_lowercase();
             let last = rng.pick(LAST_NAMES).to_ascii_lowercase();
-            sql_str(&format!("{first}.{last}.{}@example.com", row_idx + 1))
+            qstr(&format!("{first}.{last}.{}@example.com", row_idx + 1))
         }
         MockFieldType::Phone => {
             let num = 1000 + (rng.next_u64() % 9000);
             let num2 = 1000 + (rng.next_u64() % 9000);
-            sql_str(&format!("+1-555-{num}-{num2}"))
+            qstr(&format!("+1-555-{num}-{num2}"))
         }
-        MockFieldType::UuidV4 => sql_str(&uuid::Uuid::new_v4().to_string()),
+        MockFieldType::UuidV4 => qstr(&uuid::Uuid::new_v4().to_string()),
         MockFieldType::Username => {
             let first = rng.pick(FIRST_NAMES).to_ascii_lowercase();
-            sql_str(&format!("{first}_{}", 100 + row_idx))
+            qstr(&format!("{first}_{}", 100 + row_idx))
         }
-        MockFieldType::City => sql_str(rng.pick(CITIES)),
-        MockFieldType::Country => sql_str(rng.pick(COUNTRIES)),
-        MockFieldType::Company => sql_str(rng.pick(COMPANIES)),
+        MockFieldType::City => qstr(rng.pick(CITIES)),
+        MockFieldType::Country => qstr(rng.pick(COUNTRIES)),
+        MockFieldType::Company => qstr(rng.pick(COMPANIES)),
         MockFieldType::Date => {
             let day = 1 + (rng.next_u64() % 28);
             let month = 1 + (rng.next_u64() % 12);
             let year = 2020 + (rng.next_u64() % 6);
-            sql_str(&format!("{year:04}-{month:02}-{day:02}"))
+            qstr(&format!("{year:04}-{month:02}-{day:02}"))
         }
         MockFieldType::DateTime => {
             let day = 1 + (rng.next_u64() % 28);
@@ -303,21 +383,32 @@ fn generate_cell_sql(
             let year = 2023 + (rng.next_u64() % 4);
             let hour = rng.next_u64() % 24;
             let min = rng.next_u64() % 60;
-            sql_str(&format!(
+            qstr(&format!(
                 "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:00"
             ))
         }
-        MockFieldType::Boolean => ((rng.next_u64() % 2) as u8).to_string(),
+        MockFieldType::Boolean => dialect.bool_literal(rng.next_u64() % 2 == 0).to_string(),
         MockFieldType::IntegerRange(min, max) => {
-            let lo = *min.min(max);
-            let hi = *min.max(max);
-            let span = (hi - lo).max(1) as u64 + 1;
-            let val = lo + (rng.next_u64() % span) as i64;
+            let (lo, hi) = if min <= max {
+                (*min, *max)
+            } else {
+                (*max, *min)
+            };
+            let span = (hi as i128 - lo as i128) as u128;
+            let val = if span == 0 {
+                lo as i128
+            } else {
+                let offset = (rng.next_u64() as u128) % span.saturating_add(1);
+                lo as i128 + offset as i128
+            };
             val.to_string()
         }
         MockFieldType::DecimalRange(min, max) => {
-            let lo = min.min(*max);
-            let hi = min.max(*max);
+            let (lo, hi) = if min <= max {
+                (*min, *max)
+            } else {
+                (*max, *min)
+            };
             let frac = (rng.next_u64() % 10_000) as f64 / 10_000.0;
             format!("{:.2}", lo + (hi - lo) * frac)
         }
@@ -326,23 +417,36 @@ fn generate_cell_sql(
                 "NULL".to_string()
             } else {
                 let idx = (rng.next_u64() as usize) % vals.len();
-                sql_str(&vals[idx])
+                qstr(&vals[idx])
             }
         }
         MockFieldType::LoremSentence => {
             let w1 = rng.pick(WORDS);
             let w2 = rng.pick(WORDS);
             let w3 = rng.pick(WORDS);
-            sql_str(&format!("{w1} {w2} {w3} #{}", row_idx + 1))
+            qstr(&format!("{w1} {w2} {w3} #{}", row_idx + 1))
         }
     }
 }
 
+#[cfg(test)]
 pub fn generate_mock_insert_statements(cfg: &MockGenConfig, batch_size: usize) -> Vec<String> {
+    generate_mock_insert_statements_with_dialect(cfg, batch_size, crate::dialect::Dialect::MySql)
+}
+
+pub fn generate_mock_insert_statements_with_dialect(
+    cfg: &MockGenConfig,
+    batch_size: usize,
+    dialect: crate::dialect::Dialect,
+) -> Vec<String> {
     let mut stmts = Vec::new();
-    let table_ident = crate::dialect::Dialect::MySql.quote_ident(&cfg.table_name);
+    let table_ident = dialect.quote_table_ref(&cfg.table_name);
     if cfg.truncate_before {
-        stmts.push(format!("TRUNCATE TABLE {table_ident};"));
+        if dialect == crate::dialect::Dialect::Sqlite {
+            stmts.push(format!("DELETE FROM {table_ident};"));
+        } else {
+            stmts.push(format!("TRUNCATE TABLE {table_ident};"));
+        }
     }
 
     let active_cols: Vec<&(String, MockFieldType)> = cfg
@@ -357,7 +461,7 @@ pub fn generate_mock_insert_statements(cfg: &MockGenConfig, batch_size: usize) -
 
     let col_list = active_cols
         .iter()
-        .map(|(name, _)| crate::dialect::Dialect::MySql.quote_ident(name))
+        .map(|(name, _)| dialect.quote_ident(name))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -369,7 +473,14 @@ pub fn generate_mock_insert_statements(cfg: &MockGenConfig, batch_size: usize) -
         let vals = active_cols
             .iter()
             .map(|(name, strat)| {
-                generate_cell_sql(name, strat, row_idx, &mut rng, &cfg.fk_parent_samples)
+                generate_cell_sql(
+                    name,
+                    strat,
+                    row_idx,
+                    &mut rng,
+                    &cfg.fk_parent_samples,
+                    dialect,
+                )
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -391,10 +502,11 @@ pub async fn fetch_fk_parent_samples(
     database: &str,
     table: &TableSchema,
 ) -> Result<HashMap<String, Vec<String>>> {
+    let dialect = session.dialect();
     let mut out = HashMap::new();
     for fk in &table.foreign_keys {
-        let ref_tbl = crate::dialect::Dialect::MySql.quote_ident(&fk.referenced_table);
-        let ref_col = crate::dialect::Dialect::MySql.quote_ident(&fk.referenced_column);
+        let ref_tbl = dialect.quote_table_ref(&fk.referenced_table);
+        let ref_col = dialect.quote_ident(&fk.referenced_column);
         let sql = format!("SELECT DISTINCT {ref_col} FROM {ref_tbl} LIMIT 200");
         if let Ok(res) = session.execute_query(database, &sql, None, Some(200)).await {
             let samples: Vec<String> = res
@@ -402,7 +514,11 @@ pub async fn fetch_fk_parent_samples(
                 .iter()
                 .filter_map(|r| r.first())
                 .filter(|c| !c.is_null())
-                .map(sql_literal)
+                .map(|c| match c {
+                    CellValue::Text(s) => dialect.string_literal(s),
+                    CellValue::Bytes(b) => dialect.bytes_literal(b),
+                    other => sql_literal(other),
+                })
                 .collect();
             if !samples.is_empty() {
                 out.insert(fk.column_name.clone(), samples);
@@ -456,5 +572,40 @@ mod tests {
             ])
         );
         assert_eq!(parse_enum_values("varchar(255)"), None);
+    }
+
+    #[test]
+    fn test_regression_enum_commas_decimal_i64_and_dialects() {
+        assert_eq!(
+            parse_enum_values("ENUM('a,b','c''d','e')"),
+            Some(vec!["a,b".to_string(), "c'd".to_string(), "e".to_string()])
+        );
+        assert_eq!(normalize_base_type("decimal(10,2) unsigned"), "decimal");
+
+        let cfg = MockGenConfig {
+            table_name: "items".to_string(),
+            row_count: 2,
+            truncate_before: true,
+            column_strategies: vec![
+                (
+                    "big".to_string(),
+                    MockFieldType::IntegerRange(i64::MIN, i64::MAX),
+                ),
+                ("active".to_string(), MockFieldType::Boolean),
+            ],
+            fk_parent_samples: HashMap::new(),
+        };
+
+        let sqlite_stmts =
+            generate_mock_insert_statements_with_dialect(&cfg, 10, crate::dialect::Dialect::Sqlite);
+        assert_eq!(sqlite_stmts[0], "DELETE FROM \"items\";");
+
+        let pg_stmts = generate_mock_insert_statements_with_dialect(
+            &cfg,
+            10,
+            crate::dialect::Dialect::Postgres,
+        );
+        assert_eq!(pg_stmts[0], "TRUNCATE TABLE \"items\";");
+        assert!(pg_stmts[1].contains("TRUE") || pg_stmts[1].contains("FALSE"));
     }
 }

@@ -327,7 +327,7 @@ impl MysqlRustyApp {
             dup.name = format!("{} (Copy)", dup.name);
             dup.is_demo = false;
             self.config.connections.push(dup);
-            let _ = self.config.save();
+            let _ = self.config.save_with_secrets();
             self.status_banner = "Duplicated connection profile.".to_string();
         }
         if let Some(prof) = to_connect {
@@ -398,6 +398,9 @@ impl MysqlRustyApp {
                     ui.add_space(10.0);
 
                     ui.vertical(|ui| {
+                        if compact_grid {
+                            ui.set_min_height(136.0);
+                        }
                         // Title row with favorite star & badges
                         ui.horizontal_wrapped(|ui| {
                             let star_txt = if prof.is_favorite { "★" } else { "☆" };
@@ -501,14 +504,7 @@ impl MysqlRustyApp {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 let connect_btn = if is_demo {
-                                    egui::Button::new(
-                                        RichText::new("Connect")
-                                            .size(12.5)
-                                            .color(Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .fill(Color32::from_rgb(5, 150, 105))
-                                    .corner_radius(egui::CornerRadius::same(6))
+                                    pal.success_button("Connect")
                                 } else {
                                     pal.primary_button("Connect")
                                 };
@@ -543,14 +539,7 @@ impl MysqlRustyApp {
                     if !compact_grid {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let connect_btn = if is_demo {
-                                egui::Button::new(
-                                    RichText::new("Connect")
-                                        .size(13.0)
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(5, 150, 105))
-                                .corner_radius(egui::CornerRadius::same(6))
+                                pal.success_button("Connect")
                             } else {
                                 pal.primary_button("Connect")
                             };
@@ -589,7 +578,7 @@ impl MysqlRustyApp {
                     .rect_filled(bar_rect, egui::CornerRadius::same(2), card_accent);
             });
 
-        let hovered = frame_resp.response.hovered();
+        let hovered = ui.rect_contains_pointer(frame_resp.response.rect);
         ui.ctx().data_mut(|d| d.insert_temp(card_id, hovered));
 
         if frame_resp
