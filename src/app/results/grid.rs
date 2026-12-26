@@ -45,6 +45,22 @@ impl MysqlRustyApp {
 
         let mut result = self.tabs[self.active_tab_idx].last_result.clone().unwrap();
         let active_schema_opt = self.schemas.get(&self.active_database).cloned();
+        let active_prof = self
+            .config
+            .connections
+            .iter()
+            .find(|c| Some(&c.id) == self.active_profile_id.as_ref());
+        let is_read_only = active_prof.is_some_and(|p| p.read_only);
+        let is_prod = active_prof.is_some_and(|p| p.environment == Environment::Production);
+        let prod_name = active_prof
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "active server".to_string());
+        let profile_missing = active_prof.is_none();
+        let dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or_default();
         let mut trigger_commit_edits = false;
         let mut trigger_commit_deletes = false;
         let mut trigger_fk_lookup: Option<(String, String, String)> = None; // (key, ref_table, ref_col)
@@ -54,12 +70,17 @@ impl MysqlRustyApp {
         let mut duplicate_insert_tab: Option<(String, String)> = None;
         let mut copy_banner_msg: Option<String> = None;
         let mut load_all_sql: Option<String> = None;
-        let fk_cache_snapshot = self.fk_lookup_cache.clone();
+        let fk_cache_snapshot = if self.tabs[self.active_tab_idx].show_row_inspector {
+            Some(self.fk_lookup_cache.clone())
+        } else {
+            None
+        };
         let pending_edits;
         let pending_deletes;
 
         {
             let tab = &mut self.tabs[self.active_tab_idx];
+            let tab_id_salt = tab.id.clone();
 
             // Multi-Result Sub-Tabs (when a script executes multiple statements)
             if tab.multi_results.len() > 1 {
@@ -71,16 +92,21 @@ impl MysqlRustyApp {
                             .color(pal.accent_text),
                     );
                     if tab.multi_result_layout == MultiResultLayout::Tabs {
+                        let mut switch_to_idx: Option<usize> = None;
                         for (r_idx, r_item) in tab.multi_results.iter().enumerate() {
                             let is_sel = tab.active_result_idx == r_idx;
                             let lbl = format!("Result {} ({} rows)", r_idx + 1, r_item.rows.len());
                             if ui.selectable_label(is_sel, lbl).clicked() {
-                                tab.active_result_idx = r_idx;
-                                tab.last_result = Some(r_item.clone());
-                                tab.current_page = 0;
-                                tab.sort_column = None;
-                                result = r_item.clone();
+                                switch_to_idx = Some(r_idx);
                             }
+                        }
+                        if let Some(r_idx) = switch_to_idx
+                            && let Some(r_item) = tab.multi_results.get(r_idx).cloned()
+                        {
+                            tab.active_result_idx = r_idx;
+                            tab.last_result = Some(r_item.clone());
+                            tab.reset_result_ui_state();
+                            result = r_item;
                         }
                     } else {
                         ui.label(
@@ -98,7 +124,7 @@ impl MysqlRustyApp {
                                 None => "Auto".to_string(),
                                 Some(c) => format!("{c}"),
                             };
-                            egui::ComboBox::from_id_salt("multi_res_cols_combo")
+                            egui::ComboBox::from_id_salt(("multi_res_cols_combo", &tab_id_salt))
                                 .selected_text(current_cols_label)
                                 .width(58.0)
                                 .show_ui(ui, |ui| {
@@ -155,9 +181,35 @@ impl MysqlRustyApp {
                 ui.separator();
 
                 if tab.multi_result_layout != MultiResultLayout::Tabs {
-                    Self::render_multi_results_split_view(ui, tab);
+                    Self::render_multi_results_split_view(ui, tab, &pal);
                     return;
                 }
+            }
+
+            if result.columns.is_empty() {
+                pal.banner_frame(pal.success_bg, pal.success)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            let msg = if result.status_message.trim().is_empty() {
+                                format!(
+                                    "Statement executed ({} row(s) affected, {} ms).",
+                                    result.affected_rows, result.duration_ms
+                                )
+                            } else {
+                                result.status_message.clone()
+                            };
+                            ui.label(RichText::new(msg).color(pal.success).strong());
+                            let mut meta = format!(
+                                "Rows affected: {}  •  Duration: {} ms",
+                                result.affected_rows, result.duration_ms
+                            );
+                            if let Some(last_id) = result.last_insert_id {
+                                meta.push_str(&format!("  •  Last insert ID: {last_id}"));
+                            }
+                            ui.label(RichText::new(meta).small().color(pal.text_secondary));
+                        });
+                    });
+                return;
             }
 
             if result.truncated {
@@ -201,11 +253,14 @@ impl MysqlRustyApp {
             // Results Action Bar (Filter, Pagination, Export, Inline Edit Commit)
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Filter:").color(pal.text_secondary));
-                ui.add(
+                let filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut tab.row_filter)
                         .desired_width(130.0)
                         .hint_text("Search rows..."),
                 );
+                if filter_resp.changed() {
+                    tab.current_page = 0;
+                }
 
                 let filter_btn_txt = if tab.show_visual_filter {
                     "Hide Filter ▴"
@@ -217,7 +272,7 @@ impl MysqlRustyApp {
                 }
 
                 ui.separator();
-                egui::ComboBox::from_id_salt("results_page_size_combo")
+                egui::ComboBox::from_id_salt(("results_page_size_combo", &tab_id_salt))
                     .selected_text(if tab.page_size == 0 {
                         "All rows".to_string()
                     } else {
@@ -297,7 +352,21 @@ impl MysqlRustyApp {
 
                 if let (Some(tbl), Some(pk)) = (&result.editable_table, &result.primary_key_column)
                 {
-                    pal.badge(ui, &format!("Editable: {tbl} ({pk})"), pal.success, pal.success_bg);
+                    if is_read_only {
+                        pal.badge(
+                            ui,
+                            &format!("Read-Only: {tbl} ({pk})"),
+                            pal.muted_text,
+                            pal.badge_bg,
+                        );
+                    } else {
+                        pal.badge(
+                            ui,
+                            &format!("Editable: {tbl} ({pk})"),
+                            pal.success,
+                            pal.success_bg,
+                        );
+                    }
                 }
 
                 if !tab.pending_edits.is_empty() {
@@ -309,7 +378,11 @@ impl MysqlRustyApp {
                     .fill(pal.warning_bg)
                     .stroke(Stroke::new(1.0, pal.warning))
                     .corner_radius(egui::CornerRadius::same(4));
-                    if ui.add(apply_btn).clicked() {
+                    if ui
+                        .add_enabled(!is_read_only, apply_btn)
+                        .on_disabled_hover_text("Disabled on read-only connections")
+                        .clicked()
+                    {
                         trigger_commit_edits = true;
                     }
                     if ui.small_button("Discard").clicked() {
@@ -319,41 +392,67 @@ impl MysqlRustyApp {
 
                 ui.separator();
                 ui.menu_button("Export ▾", |ui| {
-                    if ui.button("Export CSV...").clicked()
-                        && let Ok(csv_data) = to_csv_string(&result)
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("query_results.csv")
-                            .save_file()
-                        {
-                            let _ = save_string_to_path(&path, &csv_data);
-                        } else {
-                            ui.ctx().copy_text(csv_data);
-                        }
-                        if result.truncated {
-                            copy_banner_msg = Some(format!(
-                                "Exported CSV. Warning: Export contains only the first {} rows.",
-                                result.rows.len()
-                            ));
+                    if ui.button("Export CSV...").clicked() {
+                        match to_csv_string(&result) {
+                            Ok(csv_data) => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("query_results.csv")
+                                    .save_file()
+                                {
+                                    match save_string_to_path(&path, &csv_data) {
+                                        Ok(()) => {
+                                            copy_banner_msg = Some(if result.truncated {
+                                                format!(
+                                                    "Exported CSV to {}. Warning: contains only the first {} rows.",
+                                                    path.display(),
+                                                    result.rows.len()
+                                                )
+                                            } else {
+                                                format!("Exported CSV to {}.", path.display())
+                                            });
+                                        }
+                                        Err(e) => {
+                                            copy_banner_msg =
+                                                Some(format!("Failed to export CSV: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                copy_banner_msg = Some(format!("Failed to build CSV: {e}"));
+                            }
                         }
                         ui.close();
                     }
-                    if ui.button("Export JSON...").clicked()
-                        && let Ok(json_data) = to_json_string(&result)
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("query_results.json")
-                            .save_file()
-                        {
-                            let _ = save_string_to_path(&path, &json_data);
-                        } else {
-                            ui.ctx().copy_text(json_data);
-                        }
-                        if result.truncated {
-                            copy_banner_msg = Some(format!(
-                                "Exported JSON. Warning: Export contains only the first {} rows.",
-                                result.rows.len()
-                            ));
+                    if ui.button("Export JSON...").clicked() {
+                        match to_json_string(&result) {
+                            Ok(json_data) => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("query_results.json")
+                                    .save_file()
+                                {
+                                    match save_string_to_path(&path, &json_data) {
+                                        Ok(()) => {
+                                            copy_banner_msg = Some(if result.truncated {
+                                                format!(
+                                                    "Exported JSON to {}. Warning: contains only the first {} rows.",
+                                                    path.display(),
+                                                    result.rows.len()
+                                                )
+                                            } else {
+                                                format!("Exported JSON to {}.", path.display())
+                                            });
+                                        }
+                                        Err(e) => {
+                                            copy_banner_msg =
+                                                Some(format!("Failed to export JSON: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                copy_banner_msg = Some(format!("Failed to build JSON: {e}"));
+                            }
                         }
                         ui.close();
                     }
@@ -420,12 +519,12 @@ impl MysqlRustyApp {
 
             // Visual Column Filter Bar
             if tab.show_visual_filter {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Where:")
                             .size(12.0)
                             .strong()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                            .color(pal.accent_text),
                     );
                     let selected_col_name = tab
                         .visual_filter_col
@@ -433,7 +532,7 @@ impl MysqlRustyApp {
                         .cloned()
                         .unwrap_or_else(|| "Any Column".to_string());
 
-                    egui::ComboBox::from_id_salt("results_vis_filter_col_combo")
+                    egui::ComboBox::from_id_salt(("results_vis_filter_col_combo", &tab_id_salt))
                         .selected_text(selected_col_name)
                         .width(130.0)
                         .show_ui(ui, |ui| {
@@ -455,7 +554,7 @@ impl MysqlRustyApp {
                             }
                         });
 
-                    egui::ComboBox::from_id_salt("results_vis_filter_op_combo")
+                    egui::ComboBox::from_id_salt(("results_vis_filter_op_combo", &tab_id_salt))
                         .selected_text(tab.visual_filter_op.label())
                         .width(115.0)
                         .show_ui(ui, |ui| {
@@ -479,9 +578,11 @@ impl MysqlRustyApp {
                             }
                         });
 
-                    if tab.visual_filter_op != VisualFilterOp::IsNull
-                        && tab.visual_filter_op != VisualFilterOp::IsNotNull
-                    {
+                    let is_null_op = matches!(
+                        tab.visual_filter_op,
+                        VisualFilterOp::IsNull | VisualFilterOp::IsNotNull
+                    );
+                    if !is_null_op {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut tab.visual_filter_val)
                                 .desired_width(160.0)
@@ -492,23 +593,177 @@ impl MysqlRustyApp {
                         }
                     }
 
-                    if (!tab.visual_filter_val.is_empty() || tab.visual_filter_col.is_some())
+                    if (!tab.visual_filter_val.is_empty()
+                        || tab.visual_filter_col.is_some()
+                        || is_null_op)
                         && ui.small_button("Clear").clicked()
                     {
                         tab.visual_filter_val.clear();
                         tab.visual_filter_col = None;
+                        tab.visual_filter_op = VisualFilterOp::Contains;
                         tab.current_page = 0;
                     }
                 });
                 ui.add_space(2.0);
             }
 
+            // Filter & sort rows (cached per result_id/filter/sort key; shared by Table and Chart views)
+            let filter_key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                result.result_id.hash(&mut h);
+                result.rows.len().hash(&mut h);
+                tab.row_filter.hash(&mut h);
+                tab.visual_filter_col.hash(&mut h);
+                (tab.visual_filter_op as u8).hash(&mut h);
+                tab.visual_filter_val.hash(&mut h);
+                tab.sort_column.hash(&mut h);
+                h.finish()
+            };
+
+            if tab.cached_filter_key != filter_key {
+                let filter_lower = tab.row_filter.to_lowercase();
+                let val_filter_lower = tab.visual_filter_val.to_lowercase();
+                let vis_op = tab.visual_filter_op;
+                let vis_val = tab.visual_filter_val.as_str();
+                let vis_col = tab.visual_filter_col;
+
+                let cell_matches_op = |cell: &CellValue, op: VisualFilterOp| -> bool {
+                    match op {
+                        VisualFilterOp::IsNull => cell.is_null(),
+                        VisualFilterOp::IsNotNull => !cell.is_null(),
+                        _ if cell.is_null() => false,
+                        VisualFilterOp::Contains => cell
+                            .display_text()
+                            .to_lowercase()
+                            .contains(&val_filter_lower),
+                        VisualFilterOp::Equals => {
+                            cell.display_text().to_lowercase() == val_filter_lower
+                        }
+                        VisualFilterOp::NotEquals => {
+                            cell.display_text().to_lowercase() != val_filter_lower
+                        }
+                        VisualFilterOp::StartsWith => cell
+                            .display_text()
+                            .to_lowercase()
+                            .starts_with(&val_filter_lower),
+                        VisualFilterOp::GreaterThan => {
+                            let text = cell.display_text();
+                            if let (Ok(n1), Ok(n2)) =
+                                (text.trim().parse::<f64>(), vis_val.trim().parse::<f64>())
+                            {
+                                n1.is_finite() && n2.is_finite() && n1 > n2
+                            } else {
+                                text.as_str() > vis_val
+                            }
+                        }
+                        VisualFilterOp::LessThan => {
+                            let text = cell.display_text();
+                            if let (Ok(n1), Ok(n2)) =
+                                (text.trim().parse::<f64>(), vis_val.trim().parse::<f64>())
+                            {
+                                n1.is_finite() && n2.is_finite() && n1 < n2
+                            } else {
+                                text.as_str() < vis_val
+                            }
+                        }
+                    }
+                };
+
+                let mut computed: Vec<usize> = (0..result.rows.len())
+                    .filter(|&r_idx| {
+                        let row = &result.rows[r_idx];
+                        if !filter_lower.is_empty()
+                            && !row
+                                .iter()
+                                .any(|c| c.display_text().to_lowercase().contains(&filter_lower))
+                        {
+                            return false;
+                        }
+                        if let Some(col_idx) = vis_col {
+                            row.get(col_idx)
+                                .is_some_and(|cell| cell_matches_op(cell, vis_op))
+                        } else if matches!(
+                            vis_op,
+                            VisualFilterOp::IsNull | VisualFilterOp::IsNotNull
+                        ) {
+                            row.iter().any(|c| cell_matches_op(c, vis_op))
+                        } else if !val_filter_lower.is_empty() {
+                            match vis_op {
+                                VisualFilterOp::NotEquals => {
+                                    row.iter().any(|c| !c.is_null())
+                                        && !row
+                                            .iter()
+                                            .any(|c| cell_matches_op(c, VisualFilterOp::Equals))
+                                }
+                                _ => row.iter().any(|c| cell_matches_op(c, vis_op)),
+                            }
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+
+                if let Some((sort_col, asc)) = tab.sort_column {
+                    computed.sort_by(|&a, &b| {
+                        use std::cmp::Ordering;
+                        let ca = result.rows[a].get(sort_col);
+                        let cb = result.rows[b].get(sort_col);
+                        let a_null = ca.is_none_or(|c| c.is_null());
+                        let b_null = cb.is_none_or(|c| c.is_null());
+                        match (a_null, b_null) {
+                            (true, true) => return Ordering::Equal,
+                            (true, false) => return Ordering::Greater,
+                            (false, true) => return Ordering::Less,
+                            (false, false) => {}
+                        }
+                        let va = ca.unwrap();
+                        let vb = cb.unwrap();
+                        let ord = match (va, vb) {
+                            (CellValue::Integer(ia), CellValue::Integer(ib)) => ia.cmp(ib),
+                            (CellValue::Bytes(ba), CellValue::Bytes(bb)) => ba.cmp(bb),
+                            _ => {
+                                let num_of = |c: &CellValue| -> Option<f64> {
+                                    match c {
+                                        CellValue::Integer(i) => Some(*i as f64),
+                                        CellValue::Float(f) => Some(*f),
+                                        CellValue::Text(s) => s.trim().parse::<f64>().ok(),
+                                        CellValue::Null | CellValue::Bytes(_) => None,
+                                    }
+                                };
+                                match (num_of(va), num_of(vb)) {
+                                    (Some(na), Some(nb)) => match (na.is_nan(), nb.is_nan()) {
+                                        (true, true) => Ordering::Equal,
+                                        (true, false) => return Ordering::Greater,
+                                        (false, true) => return Ordering::Less,
+                                        (false, false) => {
+                                            na.partial_cmp(&nb).unwrap_or(Ordering::Equal)
+                                        }
+                                    },
+                                    _ => {
+                                        let sa = va.display_text();
+                                        let sb = vb.display_text();
+                                        sa.to_lowercase()
+                                            .cmp(&sb.to_lowercase())
+                                            .then_with(|| sa.cmp(&sb))
+                                    }
+                                }
+                            }
+                        };
+                        if asc { ord } else { ord.reverse() }
+                    });
+                }
+
+                tab.cached_filtered_indices = computed;
+                tab.cached_filter_key = filter_key;
+            }
+
             if tab.view_mode == ResultViewMode::Chart {
-                Self::draw_results_chart(ui, tab, &result);
+                Self::draw_results_chart(ui, tab, &result, &pal);
                 return;
             }
 
-            // #10 Result Snapshot Compare vs Baseline (cached per baseline/result pair)
+            // #10 Result Snapshot Compare vs Baseline (cached per baseline/result_id pair)
             if tab.show_baseline_compare
                 && let Some(baseline) = &tab.baseline_result
             {
@@ -522,11 +777,7 @@ impl MysqlRustyApp {
                             .position(|c| c.eq_ignore_ascii_case(pk))
                     })
                     .unwrap_or(0);
-                let cache_key = (
-                    Arc::as_ptr(baseline) as usize,
-                    Arc::as_ptr(&result) as usize,
-                    key_idx,
-                );
+                let cache_key = (baseline.result_id, result.result_id, key_idx);
                 if tab.cached_baseline_key != cache_key || tab.cached_baseline_diff.is_none() {
                     tab.cached_baseline_diff = Some(compute_data_diff(baseline, &result, key_idx));
                     tab.cached_baseline_key = cache_key;
@@ -542,7 +793,7 @@ impl MysqlRustyApp {
                                 report.same_count
                             ))
                             .strong()
-                            .color(Color32::from_rgb(56, 189, 248)),
+                            .color(pal.accent_text),
                         );
                     });
                     ui.separator();
@@ -552,16 +803,10 @@ impl MysqlRustyApp {
                                 continue;
                             }
                             let (badge, color) = match entry.status {
-                                RowDiffStatus::OnlyInRight => {
-                                    ("+ ADDED", Color32::from_rgb(52, 211, 153))
-                                }
-                                RowDiffStatus::OnlyInLeft => {
-                                    ("- REMOVED", Color32::from_rgb(248, 113, 113))
-                                }
-                                RowDiffStatus::Modified => {
-                                    ("~ MODIFIED", Color32::from_rgb(250, 204, 21))
-                                }
-                                RowDiffStatus::Same => ("SAME", Color32::GRAY),
+                                RowDiffStatus::OnlyInRight => ("+ ADDED", pal.success),
+                                RowDiffStatus::OnlyInLeft => ("- REMOVED", pal.danger),
+                                RowDiffStatus::Modified => ("~ MODIFIED", pal.warning),
+                                RowDiffStatus::Same => ("SAME", pal.muted_text),
                             };
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(badge).small().strong().color(color));
@@ -600,7 +845,7 @@ impl MysqlRustyApp {
                             RichText::new(format!("{} row(s) selected:", sel_indices.len()))
                                 .small()
                                 .strong()
-                                .color(Color32::from_rgb(56, 189, 248)),
+                                .color(pal.accent_text),
                         );
                         if ui.small_button("Copy JSON").clicked() {
                             ui.ctx()
@@ -640,8 +885,9 @@ impl MysqlRustyApp {
                             let sql = format_rows_as_sql_insert(tbl, &result, &sel_indices);
                             duplicate_insert_tab = Some((format!("Duplicate {tbl}"), sql));
                         }
-                        if let (Some(_tbl), Some(pk_col)) =
-                            (&result.editable_table, &result.primary_key_column)
+                        if !is_read_only
+                            && let (Some(_tbl), Some(pk_col)) =
+                                (&result.editable_table, &result.primary_key_column)
                             && let Some(pk_idx) = result
                                 .columns
                                 .iter()
@@ -655,11 +901,12 @@ impl MysqlRustyApp {
                                     .any(|(idx, _, _)| *idx == r_idx)
                                     && let Some(pk_val) =
                                         result.rows.get(r_idx).and_then(|r| r.get(pk_idx))
+                                    && !pk_val.is_null()
                                 {
                                     tab.pending_row_deletes.push((
                                         r_idx,
                                         pk_col.clone(),
-                                        pk_val.display_text(),
+                                        pk_val.clone(),
                                     ));
                                 }
                             }
@@ -671,17 +918,15 @@ impl MysqlRustyApp {
 
                     if !tab.pending_row_deletes.is_empty() {
                         ui.separator();
-                        let del_btn = egui::Button::new(
-                            RichText::new(format!(
-                                "Commit Deletes ({})",
-                                tab.pending_row_deletes.len()
-                            ))
-                            .small()
-                            .strong()
-                            .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(185, 28, 28));
-                        if ui.add(del_btn).clicked() {
+                        let del_btn = pal.danger_button(format!(
+                            "Commit Deletes ({})",
+                            tab.pending_row_deletes.len()
+                        ));
+                        if ui
+                            .add_enabled(!is_read_only, del_btn)
+                            .on_disabled_hover_text("Disabled on read-only connections")
+                            .clicked()
+                        {
                             trigger_commit_deletes = true;
                         }
                         if ui.small_button("Discard Deletes").clicked() {
@@ -692,122 +937,7 @@ impl MysqlRustyApp {
                 ui.add_space(2.0);
             }
 
-            // Filter & sort rows (cached per result/filter/sort key)
-            let filter_key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (Arc::as_ptr(&result) as usize).hash(&mut h);
-                result.rows.len().hash(&mut h);
-                tab.row_filter.hash(&mut h);
-                tab.visual_filter_col.hash(&mut h);
-                (tab.visual_filter_op as u8).hash(&mut h);
-                tab.visual_filter_val.hash(&mut h);
-                tab.sort_column.hash(&mut h);
-                h.finish()
-            };
-
-            if tab.cached_filter_key != filter_key {
-                let filter_lower = tab.row_filter.to_lowercase();
-                let val_filter_lower = tab.visual_filter_val.to_lowercase();
-                let mut computed: Vec<usize> = (0..result.rows.len())
-                    .filter(|&r_idx| {
-                        let row = &result.rows[r_idx];
-                        if !filter_lower.is_empty()
-                            && !row
-                                .iter()
-                                .any(|c| c.display_text().to_lowercase().contains(&filter_lower))
-                        {
-                            return false;
-                        }
-                        if let Some(col_idx) = tab.visual_filter_col {
-                            if let Some(cell) = row.get(col_idx) {
-                                let text = cell.display_text();
-                                let text_lower = text.to_lowercase();
-                                match tab.visual_filter_op {
-                                    VisualFilterOp::Contains => {
-                                        text_lower.contains(&val_filter_lower)
-                                    }
-                                    VisualFilterOp::Equals => {
-                                        text.eq_ignore_ascii_case(&tab.visual_filter_val)
-                                    }
-                                    VisualFilterOp::NotEquals => {
-                                        !text.eq_ignore_ascii_case(&tab.visual_filter_val)
-                                    }
-                                    VisualFilterOp::StartsWith => {
-                                        text_lower.starts_with(&val_filter_lower)
-                                    }
-                                    VisualFilterOp::GreaterThan => {
-                                        if let (Ok(n1), Ok(n2)) = (
-                                            text.parse::<f64>(),
-                                            tab.visual_filter_val.parse::<f64>(),
-                                        ) {
-                                            n1 > n2
-                                        } else {
-                                            text > tab.visual_filter_val
-                                        }
-                                    }
-                                    VisualFilterOp::LessThan => {
-                                        if let (Ok(n1), Ok(n2)) = (
-                                            text.parse::<f64>(),
-                                            tab.visual_filter_val.parse::<f64>(),
-                                        ) {
-                                            n1 < n2
-                                        } else {
-                                            text < tab.visual_filter_val
-                                        }
-                                    }
-                                    VisualFilterOp::IsNull => text.is_empty() || text == "NULL",
-                                    VisualFilterOp::IsNotNull => !text.is_empty() && text != "NULL",
-                                }
-                            } else {
-                                false
-                            }
-                        } else if !val_filter_lower.is_empty() {
-                            match tab.visual_filter_op {
-                                VisualFilterOp::Contains => row.iter().any(|c| {
-                                    c.display_text().to_lowercase().contains(&val_filter_lower)
-                                }),
-                                VisualFilterOp::Equals => row.iter().any(|c| {
-                                    c.display_text()
-                                        .eq_ignore_ascii_case(&tab.visual_filter_val)
-                                }),
-                                VisualFilterOp::NotEquals => !row.iter().any(|c| {
-                                    c.display_text()
-                                        .eq_ignore_ascii_case(&tab.visual_filter_val)
-                                }),
-                                VisualFilterOp::StartsWith => row.iter().any(|c| {
-                                    c.display_text()
-                                        .to_lowercase()
-                                        .starts_with(&val_filter_lower)
-                                }),
-                                _ => true,
-                            }
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-
-                if let Some((sort_col, asc)) = tab.sort_column {
-                    computed.sort_by(|&a, &b| {
-                        let va = result.rows[a]
-                            .get(sort_col)
-                            .map(|c| c.display_text())
-                            .unwrap_or_default();
-                        let vb = result.rows[b]
-                            .get(sort_col)
-                            .map(|c| c.display_text())
-                            .unwrap_or_default();
-                        if asc { va.cmp(&vb) } else { vb.cmp(&va) }
-                    });
-                }
-
-                tab.cached_filtered_indices = computed;
-                tab.cached_filter_key = filter_key;
-            }
-            let filtered_indices = &tab.cached_filtered_indices;
-
-            let total_matching = filtered_indices.len();
+            let total_matching = tab.cached_filtered_indices.len();
             let total_pages = if tab.page_size == 0 {
                 1
             } else {
@@ -826,10 +956,11 @@ impl MysqlRustyApp {
                 let end = (start + tab.page_size).min(total_matching);
                 (start, end)
             };
-            let page_indices: Vec<usize> = if total_matching > 0 && display_start < total_matching {
-                filtered_indices[display_start..display_end].to_vec()
+            let filtered_indices: &[usize] = &tab.cached_filtered_indices;
+            let page_indices: &[usize] = if total_matching > 0 && display_start < total_matching {
+                &filtered_indices[display_start..display_end]
             } else {
-                Vec::new()
+                &[]
             };
 
             // Render pagination navigation if pages > 1
@@ -901,7 +1032,7 @@ impl MysqlRustyApp {
                     tab.row_inspector_row = Some(cur_row_idx);
                 }
 
-                egui::Panel::right("row_inspector_drawer")
+                egui::Panel::right(format!("row_inspector_drawer_{tab_id_salt}"))
                     .resizable(true)
                     .default_size(300.0)
                     .min_size(220.0)
@@ -910,7 +1041,7 @@ impl MysqlRustyApp {
                             ui.label(
                                 RichText::new(format!("Row #{}", cur_row_idx + 1))
                                     .strong()
-                                    .color(Color32::from_rgb(56, 189, 248)),
+                                    .color(pal.accent_text),
                             );
                             if ui.small_button("◀").clicked() && cur_row_idx > 0 {
                                 let next_r = cur_row_idx - 1;
@@ -939,7 +1070,9 @@ impl MysqlRustyApp {
                         });
                         ui.separator();
 
-                        let can_edit = pk_col_idx.is_some() && result.editable_table.is_some();
+                        let can_edit = !is_read_only
+                            && pk_col_idx.is_some()
+                            && result.editable_table.is_some();
                         let table_fks: Vec<crate::db::ForeignKeyInfo> = result
                             .editable_table
                             .as_ref()
@@ -954,7 +1087,7 @@ impl MysqlRustyApp {
                             .unwrap_or_default();
 
                         egui::ScrollArea::vertical()
-                            .id_salt("row_inspector_scroll")
+                            .id_salt(("row_inspector_scroll", &tab_id_salt))
                             .show(ui, |ui| {
                                 for (c_idx, col_name) in result.columns.iter().enumerate() {
                                     let is_pk = pk_col_idx == Some(c_idx);
@@ -980,9 +1113,13 @@ impl MysqlRustyApp {
                                                 "{}.{}",
                                                 fk.referenced_table, fk.referenced_column
                                             );
-                                            if let Some(opts) = fk_cache_snapshot.get(&fk_key) {
+                                            if let Some(opts) = fk_cache_snapshot
+                                                .as_ref()
+                                                .and_then(|m| m.get(&fk_key))
+                                            {
                                                 egui::ComboBox::from_id_salt((
                                                     "fk_lookup_combo",
+                                                    &tab_id_salt,
                                                     c_idx,
                                                 ))
                                                 .selected_text("FK Lookup")
@@ -1041,8 +1178,9 @@ impl MysqlRustyApp {
                                     &result.primary_key_column,
                                     result.rows.get(cur_row_idx),
                                 )
+                                && let Some(pk_cell) = row_cells.get(pk_idx)
                             {
-                                let pk_val = row_cells[pk_idx].display_text();
+                                let pk_val = pk_cell.display_text();
                                 for (c_idx, col_name) in result.columns.iter().enumerate() {
                                     if c_idx == pk_idx {
                                         continue;
@@ -1052,7 +1190,17 @@ impl MysqlRustyApp {
                                             .get(c_idx)
                                             .map(|c| c.display_text())
                                             .unwrap_or_default();
-                                        if new_val != &old_val {
+                                        if new_val == &old_val {
+                                            tab.pending_edits.retain(|e| {
+                                                !(e.row_idx == cur_row_idx && e.col_idx == c_idx)
+                                            });
+                                        } else if let Some(existing) =
+                                            tab.pending_edits.iter_mut().find(|e| {
+                                                e.row_idx == cur_row_idx && e.col_idx == c_idx
+                                            })
+                                        {
+                                            existing.new_value = new_val.clone();
+                                        } else {
                                             tab.pending_edits.push(PendingCellEdit {
                                                 row_idx: cur_row_idx,
                                                 col_idx: c_idx,
@@ -1123,7 +1271,7 @@ impl MysqlRustyApp {
                         .on_hover_text("Select/Deselect all rows on this page")
                         .changed()
                     {
-                        for &r in &page_indices {
+                        for &r in page_indices {
                             if checked {
                                 tab.selected_rows.insert(r);
                             } else {
@@ -1290,16 +1438,35 @@ impl MysqlRustyApp {
                                     if resp.lost_focus()
                                         || ui.input(|i| i.key_pressed(Key::Enter))
                                     {
-                                        if let (Some(pk_idx), Some(pk_name)) =
-                                            (pk_col_idx, &result.primary_key_column)
+                                        if let (Some(pk_idx), Some(pk_name), Some(col_name)) = (
+                                            pk_col_idx,
+                                            &result.primary_key_column,
+                                            result.columns.get(col_idx),
+                                        ) && pk_idx != col_idx
+                                            && let (Some(pk_cell), Some(old_cell)) =
+                                                (row_cells.get(pk_idx), row_cells.get(col_idx))
                                         {
-                                            let pk_val = row_cells[pk_idx].display_text();
-                                            let old_val = row_cells[col_idx].display_text();
-                                            if edit_buf != old_val {
+                                            let pk_val = pk_cell.display_text();
+                                            let old_val = old_cell.display_text();
+                                            if edit_buf == old_val {
+                                                tab.pending_edits.retain(|e| {
+                                                    !(e.row_idx == actual_row_idx
+                                                        && e.col_idx == col_idx)
+                                                });
+                                            } else if let Some(existing) = tab
+                                                .pending_edits
+                                                .iter_mut()
+                                                .find(|e| {
+                                                    e.row_idx == actual_row_idx
+                                                        && e.col_idx == col_idx
+                                                })
+                                            {
+                                                existing.new_value = edit_buf;
+                                            } else {
                                                 tab.pending_edits.push(PendingCellEdit {
                                                     row_idx: actual_row_idx,
                                                     col_idx,
-                                                    column_name: result.columns[col_idx].clone(),
+                                                    column_name: col_name.clone(),
                                                     pk_column: pk_name.clone(),
                                                     pk_value: pk_val,
                                                     new_value: edit_buf,
@@ -1310,7 +1477,10 @@ impl MysqlRustyApp {
                                     }
                                 }
                             } else {
-                                let cell = &row_cells[col_idx];
+                                let Some(cell) = row_cells.get(col_idx) else {
+                                    return;
+                                };
+                                let is_pk_col = pk_col_idx == Some(col_idx);
                                 let mut text = if let Some(p) = pending {
                                     RichText::new(&p.new_value)
                                         .color(pal.warning)
@@ -1371,14 +1541,22 @@ impl MysqlRustyApp {
                                         "Edited (original: {})",
                                         cell.display_text()
                                     ));
+                                } else if is_pk_col && result.editable_table.is_some() {
+                                    label_resp
+                                        .clone()
+                                        .on_hover_text("Primary key columns cannot be edited inline");
                                 }
                                 if label_resp.double_clicked() {
-                                    if pk_col_idx.is_some() {
-                                        tab.editing_cell = Some((
-                                            actual_row_idx,
-                                            col_idx,
-                                            cell.display_text(),
-                                        ));
+                                    if !is_read_only
+                                        && pk_col_idx.is_some()
+                                        && result.editable_table.is_some()
+                                        && !is_pk_col
+                                    {
+                                        let seed = pending
+                                            .map(|p| p.new_value.clone())
+                                            .unwrap_or_else(|| cell.display_text());
+                                        tab.editing_cell =
+                                            Some((actual_row_idx, col_idx, seed));
                                     } else {
                                         let raw_val = cell.display_text();
                                         let formatted_json = serde_json::from_str::<serde_json::Value>(&raw_val)
@@ -1386,7 +1564,11 @@ impl MysqlRustyApp {
                                             .and_then(|v| serde_json::to_string_pretty(&v).ok());
                                         cell_inspector_to_open = Some(CellInspectorState {
                                             table_name: result.editable_table.clone(),
-                                            column_name: result.columns[col_idx].clone(),
+                                            column_name: result
+                                                .columns
+                                                .get(col_idx)
+                                                .cloned()
+                                                .unwrap_or_default(),
                                             row_index: actual_row_idx,
                                             raw_value: raw_val,
                                             formatted_json,
@@ -1402,7 +1584,11 @@ impl MysqlRustyApp {
                                             .and_then(|v| serde_json::to_string_pretty(&v).ok());
                                         cell_inspector_to_open = Some(CellInspectorState {
                                             table_name: result.editable_table.clone(),
-                                            column_name: result.columns[col_idx].clone(),
+                                            column_name: result
+                                                .columns
+                                                .get(col_idx)
+                                                .cloned()
+                                                .unwrap_or_default(),
                                             row_index: actual_row_idx,
                                             raw_value: raw_val,
                                             formatted_json,
@@ -1447,11 +1633,15 @@ impl MysqlRustyApp {
                                         duplicate_insert_tab = Some((format!("Duplicate {tbl}"), sql));
                                         ui.close();
                                     }
-                                    if let (Some(_tbl), Some(pk_col), Some(pk_idx)) = (
-                                        &result.editable_table,
-                                        &result.primary_key_column,
-                                        pk_col_idx,
-                                    ) {
+                                    if !is_read_only
+                                        && let (Some(_tbl), Some(pk_col), Some(pk_idx)) = (
+                                            &result.editable_table,
+                                            &result.primary_key_column,
+                                            pk_col_idx,
+                                        )
+                                        && let Some(pk_cell) = row_cells.get(pk_idx)
+                                        && !pk_cell.is_null()
+                                    {
                                         let delete_lbl = if is_marked_delete {
                                             "Unmark Row Delete"
                                         } else {
@@ -1462,11 +1652,10 @@ impl MysqlRustyApp {
                                                 tab.pending_row_deletes
                                                     .retain(|(idx, _, _)| *idx != actual_row_idx);
                                             } else {
-                                                let pk_val = row_cells[pk_idx].display_text();
                                                 tab.pending_row_deletes.push((
                                                     actual_row_idx,
                                                     pk_col.clone(),
-                                                    pk_val,
+                                                    pk_cell.clone(),
                                                 ));
                                             }
                                             ui.close();
@@ -1475,13 +1664,23 @@ impl MysqlRustyApp {
 
                                     // Browse Related FK Rows
                                     if !cell.is_null()
-                                        && let (Some(tbl_name), Some(schema)) = (&result.editable_table, &active_schema_opt) {
-                                            let col_name = &result.columns[col_idx];
+                                        && let (Some(tbl_name), Some(schema), Some(col_name)) = (
+                                            &result.editable_table,
+                                            &active_schema_opt,
+                                            result.columns.get(col_idx),
+                                        ) {
                                             let raw_val = cell.display_text();
-                                            let formatted_val = if raw_val.parse::<i64>().is_ok() || raw_val.parse::<f64>().is_ok() {
-                                                raw_val.clone()
-                                            } else {
-                                                format!("'{}'", raw_val.replace('\'', "''"))
+                                            let formatted_val = match cell {
+                                                CellValue::Integer(i) => i.to_string(),
+                                                CellValue::Float(f) if f.is_finite() => f.to_string(),
+                                                CellValue::Bytes(b) => {
+                                                    let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+                                                    match dialect {
+                                                        crate::dialect::Dialect::Postgres => format!("'\\x{hex}'::bytea"),
+                                                        _ => format!("X'{hex}'"),
+                                                    }
+                                                }
+                                                _ => dialect.string_literal(&raw_val),
                                             };
 
                                             // Outgoing FKs
@@ -1490,7 +1689,12 @@ impl MysqlRustyApp {
                                                     if fk.column_name.eq_ignore_ascii_case(col_name) {
                                                         let lbl = format!("🔗 Browse `{}` ({} = {})", fk.referenced_table, fk.referenced_column, raw_val);
                                                         if ui.button(lbl).clicked() {
-                                                            let sql = format!("SELECT * FROM `{}` WHERE `{}` = {} LIMIT 100;", fk.referenced_table, fk.referenced_column, formatted_val);
+                                                            let sql = format!(
+                                                                "SELECT * FROM {} WHERE {} = {} LIMIT 100;",
+                                                                dialect.quote_table_ref(&fk.referenced_table),
+                                                                dialect.quote_ident(&fk.referenced_column),
+                                                                formatted_val
+                                                            );
                                                             open_related_query = Some((format!("{} ({})", fk.referenced_table, raw_val), sql));
                                                             ui.close();
                                                         }
@@ -1503,7 +1707,12 @@ impl MysqlRustyApp {
                                                     if fk.referenced_table.eq_ignore_ascii_case(tbl_name) && fk.referenced_column.eq_ignore_ascii_case(col_name) {
                                                         let lbl = format!("🔗 Browse `{}` ({} = {})", other_tbl.name, fk.column_name, raw_val);
                                                         if ui.button(lbl).clicked() {
-                                                            let sql = format!("SELECT * FROM `{}` WHERE `{}` = {} LIMIT 100;", other_tbl.name, fk.column_name, formatted_val);
+                                                            let sql = format!(
+                                                                "SELECT * FROM {} WHERE {} = {} LIMIT 100;",
+                                                                dialect.quote_table_ref(&other_tbl.name),
+                                                                dialect.quote_ident(&fk.column_name),
+                                                                formatted_val
+                                                            );
                                                             open_related_query = Some((format!("{} ({})", other_tbl.name, raw_val), sql));
                                                             ui.close();
                                                         }
@@ -1535,55 +1744,78 @@ impl MysqlRustyApp {
         }
         if let Some((fk_key, ref_table, ref_col)) = trigger_fk_lookup
             && let Some(session) = self.active_session.clone()
+            && let Some(ws_id) = self.active_workspace_id()
         {
             let db = self.active_database.clone();
             let tx = self.tx.clone();
-            let sql = format!("SELECT * FROM `{ref_table}` ORDER BY `{ref_col}` LIMIT 100;");
+            let q_tbl = dialect.quote_table_ref(&ref_table);
+            let q_col = dialect.quote_ident(&ref_col);
+            let sql = format!("SELECT * FROM {q_tbl} ORDER BY {q_col} LIMIT 100;");
             self.rt.spawn(async move {
                 let res = session
                     .execute_query(&db, &sql, None, None)
                     .await
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(AsyncEvent::FkLookupLoaded {
+                    workspace_id: ws_id,
                     key: fk_key,
+                    ref_col,
                     result: res,
                 });
             });
         }
         if trigger_commit_deletes
-            && let (Some(session), Some(table_name)) =
-                (self.active_session.clone(), result.editable_table.clone())
+            && let (Some(_session), Some(table_name), Some(pk_column)) = (
+                self.active_session.clone(),
+                result.editable_table.clone(),
+                result.primary_key_column.clone(),
+            )
         {
-            let tab_id = self.tabs[self.active_tab_idx].id.clone();
-            let db = self.active_database.clone();
-            let tx = self.tx.clone();
-            self.rt.spawn(async move {
-                let mut total_deleted = 0u64;
-                let mut err_out: Option<String> = None;
-                for (_r_idx, pk_col, pk_val) in &pending_deletes {
-                    let lit = if pk_val.parse::<i64>().is_ok() || pk_val.parse::<f64>().is_ok() {
-                        pk_val.clone()
+            if is_read_only {
+                self.status_banner = "Delete blocked: connection is in Read-Only mode.".to_string();
+            } else {
+                let tab_id = self.tabs[self.active_tab_idx].id.clone();
+                let workspace_id = self.active_workspace_id();
+                let db = self.active_database.clone();
+                let pk_values: Vec<CellValue> =
+                    pending_deletes.into_iter().map(|(_, _, val)| val).collect();
+                if is_prod || profile_missing {
+                    let preview = format!(
+                        "DELETE FROM {} WHERE {} IN ({} key(s))",
+                        dialect.quote_table_ref(&table_name),
+                        dialect.quote_ident(&pk_column),
+                        pk_values.len()
+                    );
+                    self.safety_warning_msg = if is_prod {
+                        format!(
+                            "[PRODUCTION GUARD]\nYou are connected to '{prod_name}' [PRODUCTION]. Confirm you want to delete {} row(s).",
+                            pk_values.len()
+                        )
                     } else {
-                        format!("'{}'", pk_val.replace('\'', "''"))
+                        "[WARNING] Connection profile could not be verified. Confirm you want to delete these row(s)."
+                            .to_string()
                     };
-                    let sql =
-                        format!("DELETE FROM `{table_name}` WHERE `{pk_col}` = {lit} LIMIT 1;");
-                    match session.execute_query(&db, &sql, None, None).await {
-                        Ok(r) => total_deleted += r.affected_rows.max(1),
-                        Err(e) => {
-                            err_out = Some(format!("{e:#}"));
-                            break;
-                        }
-                    }
+                    self.pending_safe_sql = preview;
+                    self.pending_safety_action = Some(PendingSafetyAction::RowDeletes {
+                        workspace_id,
+                        tab_id,
+                        database: db,
+                        table: table_name,
+                        pk_column,
+                        pk_values,
+                    });
+                    self.show_safety_modal = true;
+                } else {
+                    self.spawn_apply_row_deletes(
+                        workspace_id,
+                        tab_id,
+                        db,
+                        table_name,
+                        pk_column,
+                        pk_values,
+                    );
                 }
-                let _ = tx.send(AsyncEvent::RowDeletesApplied {
-                    tab_id,
-                    deleted_count: match err_out {
-                        Some(e) => Err(e),
-                        None => Ok(total_deleted),
-                    },
-                });
-            });
+            }
         }
         if let Some((title, sql)) = open_related_query {
             self.tabs.push(QueryTab::new(title, sql));
@@ -1593,29 +1825,76 @@ impl MysqlRustyApp {
         if let Some(ci) = cell_inspector_to_open {
             self.cell_inspector = Some(ci);
         }
-
         if let Some(prompt) = trigger_ai_prompt {
             self.show_ai_panel = true;
             self.send_chat_prompt(Some(prompt));
         }
 
         if trigger_commit_edits
-            && let (Some(session), Some(table_name)) =
+            && let (Some(_session), Some(table_name)) =
                 (self.active_session.clone(), result.editable_table.clone())
         {
-            let tab_id = self.tabs[self.active_tab_idx].id.clone();
-            let db = self.active_database.clone();
-            let tx = self.tx.clone();
-            self.rt.spawn(async move {
-                let res = session
-                    .apply_cell_edits(&db, &table_name, &pending_edits)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(AsyncEvent::CellEditsApplied {
-                    tab_id,
-                    updated_count: res,
-                });
-            });
+            if is_read_only {
+                self.status_banner =
+                    "Inline edit commit blocked: connection is in Read-Only mode.".to_string();
+            } else {
+                let tab_id = self.tabs[self.active_tab_idx].id.clone();
+                let workspace_id = self.active_workspace_id();
+                let db = self.active_database.clone();
+                if is_prod || profile_missing {
+                    let preview_lines: Vec<String> = pending_edits
+                        .iter()
+                        .take(5)
+                        .map(|e| {
+                            format!(
+                                "UPDATE {} SET {} = {} WHERE {} = {};",
+                                dialect.quote_table_ref(&table_name),
+                                dialect.quote_ident(&e.column_name),
+                                if e.new_value.eq_ignore_ascii_case("NULL") {
+                                    "NULL".to_string()
+                                } else {
+                                    dialect.string_literal(&e.new_value)
+                                },
+                                dialect.quote_ident(&e.pk_column),
+                                dialect.string_literal(&e.pk_value),
+                            )
+                        })
+                        .collect();
+                    let mut preview = preview_lines.join("\n");
+                    if pending_edits.len() > 5 {
+                        preview.push_str(&format!(
+                            "\n-- ... and {} more edit(s)",
+                            pending_edits.len() - 5
+                        ));
+                    }
+                    self.safety_warning_msg = if is_prod {
+                        format!(
+                            "[PRODUCTION GUARD]\nYou are connected to '{prod_name}' [PRODUCTION]. Confirm you want to commit {} inline edit(s).",
+                            pending_edits.len()
+                        )
+                    } else {
+                        "[WARNING] Connection profile could not be verified. Confirm you want to commit these inline edit(s)."
+                            .to_string()
+                    };
+                    self.pending_safe_sql = preview;
+                    self.pending_safety_action = Some(PendingSafetyAction::CellEdits {
+                        workspace_id,
+                        tab_id,
+                        database: db,
+                        table: table_name,
+                        edits: pending_edits,
+                    });
+                    self.show_safety_modal = true;
+                } else {
+                    self.spawn_apply_cell_edits(
+                        workspace_id,
+                        tab_id,
+                        db,
+                        table_name,
+                        pending_edits,
+                    );
+                }
+            }
         }
     }
 }

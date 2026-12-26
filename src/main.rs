@@ -59,8 +59,11 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 fn cleanup_old_logs(logs_dir: &std::path::Path, max_age_days: u64) {
-    let cutoff =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(max_age_days * 24 * 60 * 60);
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
+        max_age_days.saturating_mul(24 * 60 * 60),
+    )) else {
+        return;
+    };
     if let Ok(entries) = std::fs::read_dir(logs_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -113,16 +116,23 @@ fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
 
 fn main() -> eframe::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let _log_guard = init_logging();
 
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("mcp") {
-        if let Err(err) = mcp::run_mcp_cli(&args[2..]) {
+        let sub_args = &args[2..];
+        if sub_args.iter().any(|a| a == "--help" || a == "-h") {
+            let _ = mcp::run_mcp_cli(sub_args);
+            return Ok(());
+        }
+        let _log_guard = init_logging();
+        if let Err(err) = mcp::run_mcp_cli(sub_args) {
             eprintln!("MCP server error: {err:#}");
             std::process::exit(1);
         }
         return Ok(());
     }
+
+    let _log_guard = init_logging();
 
     let rt = Arc::new(
         Runtime::new().expect("Failed to initialize asynchronous Tokio runtime for MySQL-Rusty"),

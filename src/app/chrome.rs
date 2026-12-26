@@ -3,8 +3,13 @@ use super::*;
 impl MysqlRustyApp {
     pub(crate) fn render_open_connections_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
+        let bar_h = match self.config.ui.density {
+            crate::config::UiDensity::Compact => 28.0,
+            crate::config::UiDensity::Comfortable => 32.0,
+            crate::config::UiDensity::Spacious => 36.0,
+        };
         egui::Panel::top("open_connections_tab_bar")
-            .exact_size(32.0)
+            .exact_size(bar_h)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(4.0);
@@ -148,8 +153,15 @@ impl MysqlRustyApp {
 
     pub(crate) fn render_top_toolbar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
+        let tb_h = match self.config.ui.density {
+            crate::config::UiDensity::Compact => 40.0,
+            crate::config::UiDensity::Comfortable => 46.0,
+            crate::config::UiDensity::Spacious => 52.0,
+        };
+        let is_compact_width = ui.available_width() < 1180.0;
+        let is_narrow = ui.available_width() < 980.0;
         egui::Panel::top("top_toolbar")
-            .exact_size(46.0)
+            .exact_size(tb_h)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(4.0);
@@ -166,18 +178,20 @@ impl MysqlRustyApp {
                     }
                     ui.add_space(2.0);
                     // Brand Logo
-                    ui.label(
-                        RichText::new("MySQL-Rusty")
-                            .size(15.5)
-                            .color(pal.accent_text)
-                            .strong(),
-                    );
+                    if !is_narrow {
+                        ui.label(
+                            RichText::new("MySQL-Rusty")
+                                .size(15.0)
+                                .color(pal.accent_text)
+                                .strong(),
+                        );
+                    }
                     if let Some(session) = &self.active_session {
                         pal.dialect_badge(ui, session.dialect());
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
 
                     // Connection selector & status indicator
                     let is_connected = self.active_session.is_some();
@@ -200,7 +214,7 @@ impl MysqlRustyApp {
 
                     egui::ComboBox::from_id_salt("conn_selector")
                         .selected_text(RichText::new(active_conn_name).strong())
-                        .width(180.0)
+                        .width(if is_compact_width { 135.0 } else { 180.0 })
                         .show_ui(ui, |ui| {
                             let profiles = self.config.connections.clone();
                             for prof in profiles {
@@ -233,6 +247,7 @@ impl MysqlRustyApp {
                         .on_hover_text("Open servers and connection profiles")
                         .clicked()
                     {
+                        self.switch_to_workspace(None);
                         self.sidebar_tab = SidebarTab::Connections;
                     }
 
@@ -251,7 +266,12 @@ impl MysqlRustyApp {
                         ui.add_space(2.0);
 
                         // Database Selector
-                        ui.label(RichText::new(rust_i18n::t!("toolbar.db_label")).color(pal.muted_text));
+                        if !is_narrow {
+                            ui.label(
+                                RichText::new(rust_i18n::t!("toolbar.db_label"))
+                                    .color(pal.muted_text),
+                            );
+                        }
                         let none_db = rust_i18n::t!("toolbar.none");
                         let current_db = if self.active_database.is_empty() {
                             none_db.as_ref()
@@ -260,7 +280,7 @@ impl MysqlRustyApp {
                         };
                         egui::ComboBox::from_id_salt("db_selector")
                             .selected_text(current_db)
-                            .width(140.0)
+                            .width(if is_compact_width { 105.0 } else { 140.0 })
                             .show_ui(ui, |ui| {
                                 let dbs = self.databases.clone();
                                 for db in dbs {
@@ -302,20 +322,7 @@ impl MysqlRustyApp {
                             .map(|t| t.is_running)
                             .unwrap_or(false);
 
-                        let run_fill = if pal.is_dark {
-                            Color32::from_rgb(5, 150, 105) // Emerald 600
-                        } else {
-                            Color32::from_rgb(22, 163, 74) // Green 600
-                        };
-                        let run_btn = egui::Button::new(
-                            RichText::new(run_label)
-                                .color(Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(run_fill)
-                        .corner_radius(egui::CornerRadius::same(6));
-
-                        let run_resp = ui.add(run_btn);
+                        let run_resp = ui.add(pal.success_button(run_label.as_ref()));
                         self.tour
                             .set_anchor(crate::tour::TourAnchor::RunButton, run_resp.rect);
                         if run_resp.clicked() {
@@ -325,7 +332,7 @@ impl MysqlRustyApp {
 
                         if self.connection_lost.is_some()
                             && ui
-                                .add(pal.danger_button(rust_i18n::t!("toolbar.reconnect").trim()))
+                                .add(pal.danger_button(rust_i18n::t!("toolbar.reconnect")))
                                 .on_hover_text(
                                     self.connection_lost
                                         .as_deref()
@@ -353,7 +360,7 @@ impl MysqlRustyApp {
                                 );
                             }
                             if ui
-                                .add(pal.danger_button("■ Stop"))
+                                .add(pal.danger_button(format!("■ {}", rust_i18n::t!("toolbar.stop"))))
                                 .on_hover_text("Abort running query execution")
                                 .clicked()
                             {
@@ -365,22 +372,23 @@ impl MysqlRustyApp {
                                     tab.run_started_at = None;
                                     tab.last_error = Some("Query cancelled by user".to_string());
                                 }
-                                if let Some(session) = self.active_session.clone()
-                                    && let Some(conn_id) = session.editor_connection_id()
-                                {
-                                    self.rt.spawn(async move {
-                                        if let Err(err) = session.kill_query(conn_id).await {
-                                            tracing::warn!(conn_id, error = %err, "Failed to KILL QUERY on server");
-                                        } else {
-                                            tracing::info!(conn_id, "Cancelled query on server via KILL QUERY");
-                                        }
-                                    });
+                                if let Some(session) = self.active_session.clone() {
+                                    session.interrupt_active_query();
+                                    if let Some(conn_id) = session.editor_connection_id() {
+                                        self.rt.spawn(async move {
+                                            if let Err(err) = session.kill_query(conn_id).await {
+                                                tracing::warn!(conn_id, error = %err, "Failed to KILL QUERY on server");
+                                            } else {
+                                                tracing::info!(conn_id, "Cancelled query on server via KILL QUERY");
+                                            }
+                                        });
+                                    }
                                 }
                                 self.status_banner = "Query cancelled by user.".to_string();
                             }
                         }
 
-                        if !has_selection {
+                        if !has_selection && !is_narrow {
                             let run_stmt_btn = egui::Button::new(
                                 RichText::new("↳ Stmt")
                                     .color(pal.success)
@@ -400,25 +408,46 @@ impl MysqlRustyApp {
                             }
                         }
 
-                        if ui
-                            .button("Explain")
-                            .on_hover_text("Inspect execution plan for current query")
-                            .clicked()
-                        {
-                            self.execute_current_tab_query(Some("EXPLAIN"));
-                        }
+                        if !is_compact_width {
+                            if ui
+                                .button(rust_i18n::t!("toolbar.explain"))
+                                .on_hover_text("Inspect execution plan for current query")
+                                .clicked()
+                            {
+                                self.execute_current_tab_query(Some("EXPLAIN"));
+                            }
 
-                        if ui
-                            .button("Format")
-                            .on_hover_text("Format SQL clauses cleanly (Ctrl+Shift+F)")
-                            .clicked()
-                            && let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
-                        {
-                            tab.sql = format_sql_pretty(&tab.sql);
+                            if ui
+                                .button(rust_i18n::t!("toolbar.format"))
+                                .on_hover_text("Format SQL clauses cleanly (Ctrl+Shift+F)")
+                                .clicked()
+                                && let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
+                            {
+                                tab.sql = format_sql_pretty(&tab.sql);
+                                tab.mark_sql_mutated();
+                            }
                         }
 
                         // Compact File dropdown to prevent toolbar overflow
-                        ui.menu_button("File ▾", |ui| {
+                        ui.menu_button(rust_i18n::t!("toolbar.file_menu"), |ui| {
+                            if is_compact_width {
+                                if ui.button(rust_i18n::t!("toolbar.explain")).clicked() {
+                                    self.execute_current_tab_query(Some("EXPLAIN"));
+                                    ui.close();
+                                }
+                                if ui.button(rust_i18n::t!("toolbar.format")).clicked() {
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                                        tab.sql = format_sql_pretty(&tab.sql);
+                                        tab.mark_sql_mutated();
+                                    }
+                                    ui.close();
+                                }
+                                if is_narrow && !has_selection && ui.button("↳ Run Statement").clicked() {
+                                    self.execute_current_statement();
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
                             if ui
                                 .button("Save Query (Ctrl+S)")
                                 .on_hover_text("Directly save query to library and disk")
@@ -476,10 +505,14 @@ impl MysqlRustyApp {
                         });
 
                         let ai_btn = egui::Button::new(
-                            RichText::new("AI Auto")
-                                .color(pal.purple)
-                                .size(12.0)
-                                .strong(),
+                            RichText::new(if is_compact_width {
+                                "AI"
+                            } else {
+                                "AI Auto"
+                            })
+                            .color(pal.purple)
+                            .size(12.0)
+                            .strong(),
                         )
                         .fill(pal.purple_bg)
                         .stroke(Stroke::new(1.0, pal.purple.gamma_multiply(0.5)))
@@ -493,10 +526,11 @@ impl MysqlRustyApp {
                             self.trigger_inline_ai_completion();
                         }
 
-                        if ui
-                            .button("Prompt to SQL")
-                            .on_hover_text("Generate SQL from natural language (Ctrl+I)")
-                            .clicked()
+                        if !is_compact_width
+                            && ui
+                                .button(rust_i18n::t!("toolbar.prompt_to_sql"))
+                                .on_hover_text("Generate SQL from natural language (Ctrl+I)")
+                                .clicked()
                             && let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
                         {
                             tab.nl2sql_open = !tab.nl2sql_open;
@@ -544,23 +578,29 @@ impl MysqlRustyApp {
                             } else {
                                 crate::config::ThemePreference::Dark
                             };
-                            let _ = self.config.save();
+                            let _ = self.config.save_preferences();
                         }
 
-                        let copilot_text = if self.show_ai_panel && !self.zen_mode {
-                            RichText::new("AI Copilot").color(Color32::WHITE).strong()
+                        let copilot_active = self.show_ai_panel && !self.zen_mode;
+                        let copilot_label = if is_compact_width {
+                            "Copilot".to_string()
                         } else {
-                            RichText::new("AI Copilot").color(pal.text_secondary)
+                            rust_i18n::t!("toolbar.ai_copilot").into_owned()
+                        };
+                        let copilot_text = if copilot_active {
+                            RichText::new(copilot_label).color(Color32::WHITE).strong()
+                        } else {
+                            RichText::new(copilot_label).color(pal.text_secondary)
                         };
                         let copilot_btn = egui::Button::new(copilot_text)
-                            .fill(if self.show_ai_panel && !self.zen_mode {
-                                Color32::from_rgb(126, 34, 206)
+                            .fill(if copilot_active {
+                                pal.purple
                             } else {
                                 pal.card_bg
                             })
                             .stroke(Stroke::new(
                                 1.0,
-                                if self.show_ai_panel && !self.zen_mode {
+                                if copilot_active {
                                     pal.purple
                                 } else {
                                     pal.card_border
@@ -576,8 +616,11 @@ impl MysqlRustyApp {
                         }
 
                         if ui
-                            .button(format!("⚙ {}", self.config.ai.provider.label()))
-                            .on_hover_text("Appearance, theme presets & AI provider settings")
+                            .button(format!("⚙ {}", self.config.ai.provider.short_label()))
+                            .on_hover_text(format!(
+                                "Appearance, theme presets & AI provider settings ({})",
+                                self.config.ai.provider.label()
+                            ))
                             .clicked()
                         {
                             self.show_ai_settings_modal = true;
@@ -589,8 +632,13 @@ impl MysqlRustyApp {
 
     pub(crate) fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
+        let sb_h = match self.config.ui.density {
+            crate::config::UiDensity::Compact => 24.0,
+            crate::config::UiDensity::Comfortable => 28.0,
+            crate::config::UiDensity::Spacious => 32.0,
+        };
         egui::Panel::bottom("status_bar")
-            .exact_size(28.0)
+            .exact_size(sb_h)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let dot_color = if self.connection_lost.is_some() {
@@ -602,29 +650,17 @@ impl MysqlRustyApp {
                     };
                     ui.colored_label(dot_color, "●");
 
-                    let status_max_w = (ui.available_width() - 560.0).max(110.0);
-                    ui.add_sized(
-                        [status_max_w, 18.0],
-                        egui::Label::new(
-                            RichText::new(&self.status_banner)
-                                .size(11.5)
-                                .color(pal.text_secondary),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.status_banner);
-
+                    let mut reconnect_now = false;
                     if let Some(err) = self.connection_lost.clone() {
-                        ui.separator();
                         ui.colored_label(pal.danger, rust_i18n::t!("status_bar.connection_lost"))
                             .on_hover_text(err);
                         if ui
                             .small_button(rust_i18n::t!("status_bar.reconnect"))
                             .clicked()
                         {
-                            self.auto_retry_attempted = false;
-                            self.reconnect_active_session();
+                            reconnect_now = true;
                         }
+                        ui.separator();
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -645,7 +681,7 @@ impl MysqlRustyApp {
                             .clicked()
                         {
                             self.config.ui.density = self.config.ui.density.next();
-                            let _ = self.config.save();
+                            let _ = self.config.save_preferences();
                         }
 
                         ui.separator();
@@ -656,6 +692,11 @@ impl MysqlRustyApp {
                         } else {
                             "Light"
                         };
+                        let preset_tip = if pal.is_dark {
+                            "Click to cycle dark theme preset"
+                        } else {
+                            "Switch to Dark theme"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
@@ -665,7 +706,7 @@ impl MysqlRustyApp {
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("Click to cycle theme preset")
+                            .on_hover_text(preset_tip)
                             .clicked()
                         {
                             if pal.is_dark {
@@ -678,7 +719,7 @@ impl MysqlRustyApp {
                             } else {
                                 self.config.ui.theme = crate::config::ThemePreference::Dark;
                             }
-                            let _ = self.config.save();
+                            let _ = self.config.save_preferences();
                         }
 
                         if self.active_session.is_some()
@@ -738,7 +779,26 @@ impl MysqlRustyApp {
                             ui.separator();
                             pal.badge(ui, mode.status_label(), fg, bg);
                         }
+
+                        // Remaining horizontal space goes to the left-aligned status banner.
+                        let remaining = ui.available_width().max(40.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_sized(
+                                [remaining, 18.0],
+                                egui::Label::new(
+                                    RichText::new(&self.status_banner)
+                                        .size(11.5)
+                                        .color(pal.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&self.status_banner);
+                        });
                     });
+                    if reconnect_now {
+                        self.auto_retry_attempted = false;
+                        self.reconnect_active_session();
+                    }
                 });
             });
     }

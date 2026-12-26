@@ -57,10 +57,27 @@ pub fn replace_one(text: &str, m: Range<usize>, replacement: &str, opts: &FindOp
     {
         return text.to_string();
     }
-    let slice = &text[m.clone()];
     let replaced = if opts.regex {
         match build_regex(opts) {
-            Ok(re) => re.replace(slice, replacement).into_owned(),
+            Ok(re) => {
+                if let Some(caps) = re.captures_at(text, m.start)
+                    && let Some(full) = caps.get(0)
+                    && full.start() == m.start
+                    && full.end() == m.end
+                {
+                    let mut expanded = String::new();
+                    caps.expand(replacement, &mut expanded);
+                    expanded
+                } else {
+                    let mut expanded = String::new();
+                    if let Some(caps) = re.captures(&text[m.clone()]) {
+                        caps.expand(replacement, &mut expanded);
+                        expanded
+                    } else {
+                        replacement.to_string()
+                    }
+                }
+            }
             Err(_) => replacement.to_string(),
         }
     } else {
@@ -83,13 +100,17 @@ pub fn replace_all(text: &str, opts: &FindOptions, replacement: &str) -> (String
     let mut count = 0usize;
     let mut out = String::with_capacity(text.len());
     let mut last_end = 0usize;
-    for m in re.find_iter(text) {
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
         if m.start() == m.end() {
             continue;
         }
         out.push_str(&text[last_end..m.start()]);
         if opts.regex {
-            let expanded = re.replace(&text[m.start()..m.end()], replacement);
+            let mut expanded = String::new();
+            caps.expand(replacement, &mut expanded);
             out.push_str(&expanded);
         } else {
             out.push_str(replacement);

@@ -19,10 +19,19 @@ impl MysqlRustyApp {
 
 pub(crate) fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    if fonts.font_data.contains_key("Hack") {
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("Hack".to_owned());
+    }
     let prop_candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/System/Library/Fonts/Supplemental/Arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
     ];
     for path in prop_candidates {
         if let Ok(font_bytes) = std::fs::read(path) {
@@ -42,6 +51,8 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
         "/System/Library/Fonts/Menlo.ttc",
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
     ];
     for path in mono_candidates {
         if let Ok(font_bytes) = std::fs::read(path) {
@@ -151,7 +162,16 @@ pub(crate) fn configure_theme_visuals(
 
     visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
     visuals.widgets.open.bg_fill = pal.card_hover_bg;
+    visuals.widgets.open.weak_bg_fill = pal.card_hover_bg;
     visuals.widgets.open.bg_stroke = hover_border;
+    visuals.widgets.open.fg_stroke = Stroke::new(
+        1.0,
+        if pal.is_dark {
+            Color32::WHITE
+        } else {
+            pal.text_primary
+        },
+    );
 
     let target = if pal.is_dark {
         egui::Theme::Dark

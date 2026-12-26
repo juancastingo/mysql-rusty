@@ -1,5 +1,29 @@
 use super::*;
 
+#[derive(Clone)]
+pub struct EventSender {
+    tx: UnboundedSender<AsyncEvent>,
+    ctx: egui::Context,
+}
+
+impl EventSender {
+    pub fn new(tx: UnboundedSender<AsyncEvent>, ctx: egui::Context) -> Self {
+        Self { tx, ctx }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn send(
+        &self,
+        ev: AsyncEvent,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<AsyncEvent>> {
+        let res = self.tx.send(ev);
+        if res.is_ok() {
+            self.ctx.request_repaint();
+        }
+        res
+    }
+}
+
 pub enum AsyncEvent {
     Connected {
         profile_id: String,
@@ -7,39 +31,67 @@ pub enum AsyncEvent {
         databases: Vec<String>,
         initial_schema: Option<DatabaseSchema>,
     },
-    ConnectionFailed(String),
-    SchemaLoaded(DatabaseSchema),
+    ConnectionFailed {
+        profile_id: String,
+        error: String,
+    },
+    SchemaLoaded {
+        workspace_id: Uuid,
+        schema: DatabaseSchema,
+    },
     QueryFinished {
+        workspace_id: Option<Uuid>,
         tab_id: String,
+        req_id: u64,
+        executed_sql: String,
         result: Result<QueryResult, String>,
         is_connection_error: bool,
     },
     MultiQueryFinished {
+        workspace_id: Option<Uuid>,
         tab_id: String,
+        req_id: u64,
+        executed_sql: String,
         results: Vec<Result<QueryResult, String>>,
         is_connection_error: bool,
     },
+    TxCommandFinished {
+        workspace_id: Option<Uuid>,
+        kind: &'static str,
+        result: Result<(), String>,
+    },
     CellEditsApplied {
+        workspace_id: Option<Uuid>,
         tab_id: String,
         updated_count: Result<u64, String>,
     },
     InlineAiCompletion {
+        workspace_id: Option<Uuid>,
         tab_id: String,
         req_id: u64,
         result: Result<String, String>,
     },
     ChatAiReply(Result<ChatMessage, String>),
     ServerAdminLoaded {
+        workspace_id: Uuid,
         status: Result<HashMap<String, String>, String>,
         processes: Result<QueryResult, String>,
     },
     QueryKilled(Result<u64, String>),
-    TestConnectionResult(Result<String, String>),
-    ServerVariablesLoaded(Result<Vec<(String, String)>, String>),
+    TestConnectionResult {
+        req_id: u64,
+        result: Result<String, String>,
+    },
+    ServerVariablesLoaded {
+        workspace_id: Uuid,
+        result: Result<Vec<(String, String)>, String>,
+    },
     CopilotDeviceCodeReady(Result<crate::ai::CopilotDeviceCodeResponse, String>),
     CopilotPollFinished(Result<String, String>),
     FkLookupLoaded {
+        workspace_id: Uuid,
         key: String,
+        ref_col: String,
         result: Result<QueryResult, String>,
     },
     DataDiffLoaded {
@@ -48,7 +100,7 @@ pub enum AsyncEvent {
         key_col_idx: usize,
     },
     WorkspaceSchemaLoaded {
-        ws_idx: Option<usize>,
+        ws_id: Option<Uuid>,
         db: String,
         schema: Result<DatabaseSchema, String>,
     },
@@ -61,7 +113,7 @@ pub enum AsyncEvent {
         current_stmt: String,
     },
     DbSyncFinished {
-        target_ws_idx: Option<usize>,
+        target_ws_id: Option<Uuid>,
         target_db: String,
         reload_schema: bool,
         result: Result<usize, String>,
@@ -72,42 +124,62 @@ pub enum AsyncEvent {
     },
     SqlDumpImportFinished(Result<usize, String>),
     RowDeletesApplied {
+        workspace_id: Option<Uuid>,
         tab_id: String,
         deleted_count: Result<u64, String>,
     },
-    KeepaliveResult(Result<(), String>),
-    Reconnected(Result<(String, Arc<ActiveSession>), String>),
+    KeepaliveResult {
+        workspace_id: Uuid,
+        result: Result<(), String>,
+    },
+    Reconnected {
+        workspace_id: Uuid,
+        result: Result<(String, Arc<ActiveSession>), String>,
+    },
     HistoryLoaded(Vec<crate::history::HistoryRecord>),
+    HistoryInserted,
     HistoryCleared,
     BackupProgress(crate::backup::BackupProgress),
     RestoreProgress(crate::backup::RestoreProgress),
-    SlowQueriesLoaded(Result<(bool, QueryResult), String>),
+    SlowQueriesLoaded {
+        workspace_id: Uuid,
+        result: Result<(bool, QueryResult), String>,
+    },
     SlowQueriesReset(Result<(), String>),
     ObjectDdlLoaded {
+        workspace_id: Uuid,
         title: String,
         ddl: Result<String, String>,
     },
     RoutineCallModalReady {
+        workspace_id: Uuid,
         db: String,
         routine_name: String,
         params: Result<Vec<crate::db::RoutineParamInfo>, String>,
     },
-    UsersLoaded(Result<Vec<crate::db::UserInfo>, String>),
+    UsersLoaded {
+        workspace_id: Uuid,
+        result: Result<Vec<crate::db::UserInfo>, String>,
+    },
     UserGrantsLoaded {
+        workspace_id: Uuid,
         user: String,
         host: String,
         grants: Result<Vec<String>, String>,
     },
     UserActionFinished(Result<String, String>),
     Nl2SqlFinished {
+        workspace_id: Option<Uuid>,
         tab_id: String,
         result: Result<crate::ai::Nl2SqlResult, String>,
     },
     AiOptimizePlanFinished {
+        workspace_id: Option<Uuid>,
         tab_id: String,
         result: Result<crate::ai::QueryOptimizationReport, String>,
     },
     AiErrorFixReady {
+        workspace_id: Option<Uuid>,
         tab_id: String,
         req_id: u64,
         result: Result<Option<crate::ai::SqlErrorFixSuggestion>, String>,
@@ -134,7 +206,7 @@ pub struct PendingDbSync {
     pub title: String,
     pub source_label: String,
     pub target_label: String,
-    pub target_ws_idx: Option<usize>,
+    pub target_ws_id: Option<Uuid>,
     pub target_db: String,
     pub target_is_prod: bool,
     pub target_is_read_only: bool,
@@ -213,6 +285,7 @@ pub struct QueryTab {
     pub selected_suggestion_idx: usize,
     pub current_token_prefix: String,
     pub inline_req_id: u64,
+    pub query_req_id: u64,
     pub is_running: bool,
     pub run_started_at: Option<std::time::Instant>,
     pub task_abort_handle: Option<tokio::task::AbortHandle>,
@@ -236,7 +309,7 @@ pub struct QueryTab {
     pub editing_cell: Option<(usize, usize, String)>, // (row_idx, col_idx, buffer)
     pub pending_edits: Vec<PendingCellEdit>,
     pub selected_rows: std::collections::HashSet<usize>,
-    pub pending_row_deletes: Vec<(usize, String, String)>, // (row_idx, pk_col, pk_val)
+    pub pending_row_deletes: Vec<(usize, String, CellValue)>, // (row_idx, pk_col, pk_val)
     pub show_row_inspector: bool,
     pub row_inspector_row: Option<usize>,
     pub row_inspector_buffers: Vec<String>,
@@ -254,7 +327,7 @@ pub struct QueryTab {
     pub find_cached_opts: crate::find::FindOptions,
     pub cached_filter_key: u64,
     pub cached_filtered_indices: Vec<usize>,
-    pub cached_baseline_key: (usize, usize, usize),
+    pub cached_baseline_key: (u64, u64, usize),
     pub cached_baseline_diff: Option<crate::data_diff::DataDiffReport>,
     pub find_open: bool,
     pub replace_open: bool,
@@ -295,6 +368,7 @@ impl QueryTab {
             selected_suggestion_idx: 0,
             current_token_prefix: String::new(),
             inline_req_id: 0,
+            query_req_id: 0,
             is_running: false,
             run_started_at: None,
             task_abort_handle: None,
@@ -375,6 +449,51 @@ impl QueryTab {
             self.title.clone()
         }
     }
+
+    pub fn mark_sql_mutated(&mut self) {
+        self.sql_version = self.sql_version.wrapping_add(1);
+        self.is_dirty = true;
+        self.ghost_completion = None;
+        self.ai_error_fix = None;
+        self.ai_error_fix_loading = false;
+        self.ai_error_fix_req_id = self.ai_error_fix_req_id.wrapping_add(1);
+    }
+
+    pub fn reset_result_ui_state(&mut self) {
+        self.pending_edits.clear();
+        self.pending_row_deletes.clear();
+        self.selected_rows.clear();
+        self.editing_cell = None;
+        self.show_row_inspector = false;
+        self.row_inspector_row = None;
+        self.row_inspector_buffers.clear();
+        self.sort_column = None;
+        self.current_page = 0;
+        self.cached_filter_key = 0;
+        self.cached_filtered_indices.clear();
+        self.cached_baseline_key = (0, 0, 0);
+        self.cached_baseline_diff = None;
+    }
+}
+
+#[derive(Clone)]
+pub enum PendingSafetyAction {
+    Sql(String),
+    CellEdits {
+        workspace_id: Option<Uuid>,
+        tab_id: String,
+        database: String,
+        table: String,
+        edits: Vec<PendingCellEdit>,
+    },
+    RowDeletes {
+        workspace_id: Option<Uuid>,
+        tab_id: String,
+        database: String,
+        table: String,
+        pk_column: String,
+        pk_values: Vec<CellValue>,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -395,6 +514,7 @@ pub(crate) enum BottomTab {
 
 #[derive(Clone)]
 pub(crate) struct OpenConnectionWorkspace {
+    pub(crate) id: Uuid,
     pub(crate) profile_id: String,
     pub(crate) title: String,
     pub(crate) env_color: (u8, u8, u8),

@@ -94,6 +94,13 @@ impl VimState {
                     self.mode = Mode::Normal;
                     self.reset_transient();
                     self.preferred_col = None;
+                    if self
+                        .undo_stack
+                        .last()
+                        .is_some_and(|(prev_text, _)| prev_text == text)
+                    {
+                        self.undo_stack.pop();
+                    }
                     let chars: Vec<char> = text.chars().collect();
                     if *cursor > 0 && (*cursor >= chars.len() || chars.get(*cursor) == Some(&'\n'))
                     {
@@ -213,7 +220,7 @@ impl VimState {
     }
 
     fn take_count(&mut self) -> usize {
-        self.count.take().unwrap_or(1).max(1)
+        self.count.take().unwrap_or(1).clamp(1, 100_000)
     }
 
     fn handle_normal(&mut self, key: VimKey, text: &mut String, cursor: &mut usize) -> bool {
@@ -223,7 +230,7 @@ impl VimState {
             let count = self.take_count();
             if let VimKey::Char(ch) = key {
                 let mut chars: Vec<char> = text.chars().collect();
-                if *cursor + count <= chars.len() {
+                if (*cursor).saturating_add(count) <= chars.len() {
                     self.push_undo(text, *cursor);
                     for i in 0..count {
                         if chars[*cursor + i] != '\n' {
@@ -231,7 +238,9 @@ impl VimState {
                         }
                     }
                     *text = chars.into_iter().collect();
-                    *cursor = (*cursor + count - 1).min(text.chars().count());
+                    *cursor = (*cursor)
+                        .saturating_add(count.saturating_sub(1))
+                        .min(text.chars().count());
                 }
             }
             return true;
@@ -256,7 +265,13 @@ impl VimState {
                 && (c != '0' || self.count.is_some())
             {
                 let d = c.to_digit(10).unwrap_or(0) as usize;
-                self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
+                self.count = Some(
+                    self.count
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(d)
+                        .min(100_000),
+                );
                 return true;
             }
             self.pending_op = None;
@@ -270,7 +285,13 @@ impl VimState {
             && (c != '0' || self.count.is_some())
         {
             let d = c.to_digit(10).unwrap_or(0) as usize;
-            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(d)
+                    .min(100_000),
+            );
             return true;
         }
 
@@ -520,13 +541,20 @@ impl VimState {
                 end += 1;
             }
             Some((start, end))
+        } else if key == VimKey::Char('$') {
+            let line_end = line_end_char(&chars, *cursor);
+            if *cursor < line_end {
+                Some((*cursor, line_end))
+            } else {
+                None
+            }
         } else if let Some(target) = self.apply_motion(key, &chars, *cursor, count) {
             let (lo, mut hi) = if target >= *cursor {
                 (*cursor, target)
             } else {
                 (target, *cursor)
             };
-            if matches!(key, VimKey::Char('$') | VimKey::Char('e')) && hi < chars.len() {
+            if key == VimKey::Char('e') && hi < chars.len() {
                 hi += 1;
             }
             Some((lo, hi.min(chars.len())))
@@ -537,7 +565,9 @@ impl VimState {
         if let Some((start, end)) = range
             && start < end
         {
-            self.register = slice_chars(text, start, end);
+            let removed = slice_chars(text, start, end);
+            let ended_with_nl = removed.ends_with('\n');
+            self.register = removed;
             self.register_linewise = linewise;
             if op == 'y' {
                 *cursor = start;
@@ -546,13 +576,13 @@ impl VimState {
                 remove_char_range(text, start, end);
                 *cursor = start.min(text.chars().count());
                 if op == 'c' {
-                    if linewise {
+                    if linewise && ended_with_nl {
                         insert_char_at(text, *cursor, '\n');
                     }
                     self.mode = Mode::Insert;
                 }
             }
-        } else if op == 'c' && linewise {
+        } else if op == 'c' && (linewise || key == VimKey::Char('$')) {
             self.push_undo(text, *cursor);
             self.mode = Mode::Insert;
         }
@@ -567,16 +597,23 @@ impl VimState {
         count: usize,
     ) -> Option<usize> {
         let cur = cursor.min(chars.len());
+        let clamped = count.clamp(1, 100_000);
         match key {
             VimKey::Char('h') | VimKey::Left | VimKey::Backspace => {
                 self.preferred_col = None;
                 let line_start = line_start_char(chars, cur);
-                Some(cur.saturating_sub(count).max(line_start))
+                Some(cur.saturating_sub(clamped).max(line_start))
             }
             VimKey::Char('l') | VimKey::Right => {
                 self.preferred_col = None;
+                let line_start = line_start_char(chars, cur);
                 let line_end = line_end_char(chars, cur);
-                Some((cur + count).min(line_end))
+                let max_col = if line_end > line_start {
+                    line_end - 1
+                } else {
+                    line_start
+                };
+                Some(cur.saturating_add(clamped).min(max_col))
             }
             VimKey::Char('0') => {
                 self.preferred_col = None;
@@ -599,31 +636,31 @@ impl VimState {
             VimKey::Char('j') | VimKey::Down | VimKey::Enter => Some(move_vertical(
                 chars,
                 cur,
-                count as isize,
+                clamped as isize,
                 &mut self.preferred_col,
             )),
             VimKey::Char('k') | VimKey::Up => Some(move_vertical(
                 chars,
                 cur,
-                -(count as isize),
+                -(clamped as isize),
                 &mut self.preferred_col,
             )),
             VimKey::CtrlD => Some(move_vertical(
                 chars,
                 cur,
-                10 * count as isize,
+                10isize.saturating_mul(clamped as isize),
                 &mut self.preferred_col,
             )),
             VimKey::CtrlU => Some(move_vertical(
                 chars,
                 cur,
-                -(10 * count as isize),
+                -(10isize.saturating_mul(clamped as isize)),
                 &mut self.preferred_col,
             )),
             VimKey::Char('w') => {
                 self.preferred_col = None;
                 let mut pos = cur;
-                for _ in 0..count {
+                for _ in 0..clamped {
                     pos = next_word_start(chars, pos);
                 }
                 Some(pos)
@@ -631,7 +668,7 @@ impl VimState {
             VimKey::Char('b') => {
                 self.preferred_col = None;
                 let mut pos = cur;
-                for _ in 0..count {
+                for _ in 0..clamped {
                     pos = prev_word_start(chars, pos);
                 }
                 Some(pos)
@@ -639,7 +676,7 @@ impl VimState {
             VimKey::Char('e') => {
                 self.preferred_col = None;
                 let mut pos = cur;
-                for _ in 0..count {
+                for _ in 0..clamped {
                     pos = next_word_end(chars, pos);
                 }
                 Some(pos)
@@ -1010,5 +1047,41 @@ mod tests {
 
         let (_, txt_j, _) = run_keys(&[VimKey::Char('J')], "SELECT *\n  FROM users", 0);
         assert_eq!(txt_j, "SELECT * FROM users");
+    }
+
+    #[test]
+    fn test_regression_repeat_cap_cc_and_noop_undo() {
+        // Huge repeat count must be capped safely and not hang or OOM
+        let keys = [
+            VimKey::Char('9'),
+            VimKey::Char('9'),
+            VimKey::Char('9'),
+            VimKey::Char('9'),
+            VimKey::Char('9'),
+            VimKey::Char('9'),
+            VimKey::Char('9'),
+            VimKey::Char('l'),
+        ];
+        let (_st, txt, cur) = run_keys(&keys, "abc", 0);
+        assert_eq!(txt, "abc");
+        assert!(cur <= 2);
+
+        // cc replaces current line contents and enters Insert mode
+        let (st, txt_cc, _) = run_keys(&[VimKey::Char('c'), VimKey::Char('c')], "first\nsecond", 0);
+        assert_eq!(st.mode, Mode::Insert);
+        assert_eq!(txt_cc, "\nsecond");
+
+        // No-op motion (x on empty buffer or D at EOL) must not break undo of prior real edit
+        let (_, txt_undo, _) = run_keys(
+            &[
+                VimKey::Char('x'),
+                VimKey::Char('l'),
+                VimKey::Char('D'),
+                VimKey::Char('u'),
+            ],
+            "a",
+            0,
+        );
+        assert_eq!(txt_undo, "a");
     }
 }

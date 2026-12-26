@@ -25,8 +25,14 @@ impl MysqlRustyApp {
             .get(&self.active_database)
             .map(|s| s.to_pruned_ai_ddl_context(&sql_prefix))
             .unwrap_or_default();
+        let dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or(crate::dialect::Dialect::MySql);
         let ai_cfg = self.config.ai.clone();
         let tx = self.tx.clone();
+        let workspace_id = self.active_workspace_id();
 
         self.is_inline_ai_loading = true;
         self.status_banner = format!(
@@ -35,10 +41,11 @@ impl MysqlRustyApp {
         );
 
         self.rt.spawn(async move {
-            let res = request_inline_completion(&ai_cfg, &sql_prefix, &sql_suffix, &ddl)
+            let res = request_inline_completion(&ai_cfg, dialect, &sql_prefix, &sql_suffix, &ddl)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::InlineAiCompletion {
+                workspace_id,
                 tab_id,
                 req_id,
                 result: res,
@@ -50,6 +57,7 @@ impl MysqlRustyApp {
         if !self.config.ai.enable_auto_error_fix {
             return;
         }
+        let workspace_id = self.active_workspace_id();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
@@ -63,7 +71,7 @@ impl MysqlRustyApp {
             return;
         }
 
-        tab.ai_error_fix_req_id += 1;
+        tab.ai_error_fix_req_id = tab.ai_error_fix_req_id.wrapping_add(1);
         let req_id = tab.ai_error_fix_req_id;
         tab.ai_error_fix = None;
 
@@ -71,8 +79,8 @@ impl MysqlRustyApp {
         if self.config.ai.provider == AiProvider::LocalSchema {
             if let Some(mut fix) =
                 crate::ai::compute_heuristic_sql_error_fix(&failed_sql, err_msg, schema.as_deref())
+                && align_fix_to_tab_sql(&tab.sql, &mut fix)
             {
-                align_fix_to_tab_sql(&tab.sql, &mut fix);
                 tab.ai_error_fix = Some(fix);
                 self.status_banner =
                     "AI fix ready — Press Tab to apply or Esc to dismiss.".to_string();
@@ -108,6 +116,7 @@ impl MysqlRustyApp {
             .await
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::AiErrorFixReady {
+                workspace_id,
                 tab_id: tab_id_owned,
                 req_id,
                 result: res,
@@ -133,16 +142,24 @@ impl MysqlRustyApp {
             .get(self.active_tab_idx)
             .map(|t| t.sql.clone())
             .unwrap_or_default();
-        let ddl = self
-            .schemas
-            .get(&self.active_database)
-            .map(|s| s.to_ai_ddl_context())
-            .unwrap_or_default();
+        let dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or(crate::dialect::Dialect::MySql);
+        let ddl = if self.config.ai.include_schema_context {
+            self.schemas
+                .get(&self.active_database)
+                .map(|s| s.to_ai_ddl_context())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let ai_cfg = self.config.ai.clone();
         let tx = self.tx.clone();
 
         self.rt.spawn(async move {
-            let res = request_chat_assistant(&ai_cfg, &prompt, &current_sql, &ddl)
+            let res = request_chat_assistant(&ai_cfg, dialect, &prompt, &current_sql, &ddl)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::ChatAiReply(res));
@@ -151,6 +168,11 @@ impl MysqlRustyApp {
 
     pub(crate) fn render_right_ai_panel(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
+        let active_dialect = self
+            .active_session
+            .as_ref()
+            .map(|s| s.dialect())
+            .unwrap_or(crate::dialect::Dialect::MySql);
         egui::Panel::right("ai_assistant_panel")
             .default_size(340.0)
             .size_range(260.0..=520.0)
@@ -179,13 +201,18 @@ impl MysqlRustyApp {
                         .small()
                         .color(pal.muted_text),
                 );
-                ui.checkbox(
-                    &mut self.config.ai.include_schema_context,
-                    "Include active schema DDL context",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.config.ai.include_schema_context,
+                        "Include active schema DDL context",
+                    )
+                    .changed()
+                {
+                    let _ = self.config.save_preferences();
+                }
                 ui.separator();
 
-                // Quick AI actions
+                // Quick AI actions adapted to active dialect & schema
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Explain Current Query").clicked() {
                         self.send_chat_prompt(Some(
@@ -193,14 +220,27 @@ impl MysqlRustyApp {
                         ));
                     }
                     if ui.small_button("Suggest Indexes").clicked() {
-                        self.send_chat_prompt(Some(
-                            "Rewrite the current SQL query for maximum performance in MySQL 8.0 and provide CREATE INDEX statements if helpful.".to_string(),
-                        ));
+                        let dname = active_dialect.display_name();
+                        self.send_chat_prompt(Some(format!(
+                            "Rewrite the current SQL query for maximum performance in {dname} and provide CREATE INDEX statements if helpful."
+                        )));
                     }
-                    if ui.small_button("Top Revenue Report").clicked() {
-                        self.send_chat_prompt(Some(
-                            "Write a MySQL query joining users, orders, and order_items to find the top customers and most profitable product categories.".to_string(),
-                        ));
+                    if ui.small_button("Summary Report").clicked() {
+                        let dname = active_dialect.display_name();
+                        let tables: Vec<String> = self
+                            .schemas
+                            .get(&self.active_database)
+                            .map(|s| s.tables.iter().take(3).map(|t| t.name.clone()).collect())
+                            .unwrap_or_default();
+                        let prompt = if tables.is_empty() {
+                            format!("Write a concise {dname} analytical summary query using the active database schema.")
+                        } else {
+                            format!(
+                                "Write a concise {dname} analytical summary query using {} (joining via foreign keys if present) to highlight top records and key metrics.",
+                                tables.join(", ")
+                            )
+                        };
+                        self.send_chat_prompt(Some(prompt));
                     }
                 });
                 ui.separator();
@@ -285,6 +325,9 @@ impl MysqlRustyApp {
                 if let Some((sql, run_now)) = sql_to_insert {
                     if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
                         tab.sql = sql;
+                        tab.selected_sql = None;
+                        tab.cursor_index = tab.sql.chars().count();
+                        tab.mark_sql_mutated();
                     }
                     if run_now {
                         self.execute_current_tab_query(None);
@@ -293,16 +336,18 @@ impl MysqlRustyApp {
 
                 ui.separator();
                 let can_send = !self.chat_input.trim().is_empty() && !self.is_chat_loading;
+                let chat_input_id = egui::Id::unique("ai_chat_input_box");
+                let enter_send = can_send
+                    && ui.memory(|m| m.has_focus(chat_input_id))
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
+                    ui.add(
                         egui::TextEdit::multiline(&mut self.chat_input)
+                            .id(chat_input_id)
                             .desired_rows(2)
                             .desired_width((ui.available_width() - 68.0).max(120.0))
-                            .hint_text("Ask in natural language (e.g. 'Monthly revenue by country')..."),
+                            .hint_text("Ask in natural language (Enter sends, Shift+Enter newline)..."),
                     );
-                    let enter_send = can_send
-                        && resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                     if enter_send
                         || ui
                             .add_enabled(can_send, pal.primary_button("Send"))

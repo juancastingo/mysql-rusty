@@ -1,5 +1,6 @@
 use crate::db::{ColumnInfo, DatabaseSchema, TableSchema};
-use std::collections::{HashMap, HashSet};
+use crate::dialect::Dialect;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct SchemaDiffReport {
@@ -23,8 +24,13 @@ impl SchemaDiffReport {
     }
 }
 
+#[cfg(test)]
 pub fn format_column_def(c: &ColumnInfo) -> String {
-    let mut def = format!("`{}` {}", c.name, c.data_type);
+    format_column_def_with_dialect(c, Dialect::MySql)
+}
+
+pub fn format_column_def_with_dialect(c: &ColumnInfo, dialect: Dialect) -> String {
+    let mut def = format!("{} {}", dialect.quote_ident(&c.name), c.data_type);
     if c.is_nullable {
         def.push_str(" NULL");
     } else {
@@ -32,19 +38,7 @@ pub fn format_column_def(c: &ColumnInfo) -> String {
     }
 
     if let Some(def_val) = &c.default_value {
-        let val = def_val.trim();
-        if !val.is_empty() {
-            if val.eq_ignore_ascii_case("NULL")
-                || val.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
-                || val.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
-                || (val.starts_with('\'') && val.ends_with('\''))
-            {
-                def.push_str(&format!(" DEFAULT {val}"));
-            } else {
-                let escaped = val.replace('\\', "\\\\").replace('\'', "''");
-                def.push_str(&format!(" DEFAULT '{escaped}'"));
-            }
-        }
+        def.push_str(&crate::export::format_sql_default_clause(def_val, dialect));
     }
 
     if !c.extra.trim().is_empty() {
@@ -54,25 +48,36 @@ pub fn format_column_def(c: &ColumnInfo) -> String {
     def
 }
 
+#[cfg(test)]
 pub fn generate_create_table_ddl(table: &TableSchema) -> String {
-    let mut ddl = format!("CREATE TABLE IF NOT EXISTS `{}` (\n", table.name);
+    generate_create_table_ddl_with_dialect(table, Dialect::MySql)
+}
+
+pub fn generate_create_table_ddl_with_dialect(table: &TableSchema, dialect: Dialect) -> String {
+    let mut ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {} (\n",
+        dialect.quote_ident(&table.name)
+    );
     let mut defs = Vec::new();
 
     for col in &table.columns {
-        defs.push(format!("  {}", format_column_def(col)));
+        defs.push(format!(
+            "  {}",
+            format_column_def_with_dialect(col, dialect)
+        ));
     }
 
     let pks: Vec<_> = table
         .columns
         .iter()
         .filter(|c| c.is_primary_key)
-        .map(|c| format!("`{}`", c.name))
+        .map(|c| dialect.quote_ident(&c.name))
         .collect();
     if !pks.is_empty() {
         defs.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
     }
 
-    let mut index_cols: HashMap<&str, (bool, Vec<&str>)> = HashMap::new();
+    let mut index_cols: BTreeMap<&str, (bool, Vec<&str>)> = BTreeMap::new();
     for idx in &table.indexes {
         if idx.index_name.eq_ignore_ascii_case("PRIMARY") {
             continue;
@@ -80,47 +85,85 @@ pub fn generate_create_table_ddl(table: &TableSchema) -> String {
         let entry = index_cols
             .entry(idx.index_name.as_str())
             .or_insert((!idx.non_unique, Vec::new()));
-        entry.1.push(idx.column_name.as_str());
+        if !entry.1.contains(&idx.column_name.as_str()) {
+            entry.1.push(idx.column_name.as_str());
+        }
     }
 
-    for (idx_name, (is_unique, cols)) in index_cols {
-        let u = if is_unique { "UNIQUE " } else { "" };
-        let cols_str = cols
-            .iter()
-            .map(|c| format!("`{c}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        defs.push(format!("  {}KEY `{}` ({})", u, idx_name, cols_str));
+    if dialect == Dialect::MySql {
+        for (idx_name, (is_unique, cols)) in &index_cols {
+            let u = if *is_unique { "UNIQUE " } else { "" };
+            let cols_str = cols
+                .iter()
+                .map(|c| dialect.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            defs.push(format!(
+                "  {u}KEY {} ({cols_str})",
+                dialect.quote_ident(idx_name)
+            ));
+        }
     }
 
     for fk in &table.foreign_keys {
         defs.push(format!(
-            "  CONSTRAINT `{}` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`)",
-            fk.constraint_name, fk.column_name, fk.referenced_table, fk.referenced_column
+            "  CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+            dialect.quote_ident(&fk.constraint_name),
+            dialect.quote_ident(&fk.column_name),
+            dialect.quote_ident(&fk.referenced_table),
+            dialect.quote_ident(&fk.referenced_column)
         ));
     }
 
     ddl.push_str(&defs.join(",\n"));
-    let engine = if table.engine.is_empty() {
-        "InnoDB"
+    if dialect == Dialect::MySql {
+        let engine = if table.engine.is_empty() {
+            "InnoDB"
+        } else {
+            &table.engine
+        };
+        ddl.push_str(&format!("\n) ENGINE={engine} DEFAULT CHARSET=utf8mb4;\n"));
     } else {
-        &table.engine
-    };
-    ddl.push_str(&format!("\n) ENGINE={engine} DEFAULT CHARSET=utf8mb4;\n"));
+        ddl.push_str("\n);\n");
+        for (idx_name, (is_unique, cols)) in index_cols {
+            let u = if is_unique { "UNIQUE " } else { "" };
+            let cols_str = cols
+                .iter()
+                .map(|c| dialect.quote_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            ddl.push_str(&format!(
+                "CREATE {u}INDEX {} ON {} ({cols_str});\n",
+                dialect.quote_ident(idx_name),
+                dialect.quote_ident(&table.name)
+            ));
+        }
+    }
     ddl
 }
 
 /// Compares `source` against `target` and computes the DDL migration script
 /// required to bring `target` into alignment with `source`.
+#[cfg(test)]
 pub fn diff_schemas(source: &DatabaseSchema, target: &DatabaseSchema) -> SchemaDiffReport {
-    diff_schemas_filtered(source, target, None)
+    diff_schemas_with_dialect(source, target, None, Dialect::MySql)
 }
 
 /// Like [`diff_schemas`], but restricts comparison to `included_tables` when `Some`.
+#[allow(dead_code)]
 pub fn diff_schemas_filtered(
     source: &DatabaseSchema,
     target: &DatabaseSchema,
     included_tables: Option<&HashSet<String>>,
+) -> SchemaDiffReport {
+    diff_schemas_with_dialect(source, target, included_tables, Dialect::MySql)
+}
+
+pub fn diff_schemas_with_dialect(
+    source: &DatabaseSchema,
+    target: &DatabaseSchema,
+    included_tables: Option<&HashSet<String>>,
+    dialect: Dialect,
 ) -> SchemaDiffReport {
     let is_included = |name: &str| included_tables.is_none_or(|set| set.contains(name));
     let mut summary = Vec::new();
@@ -142,7 +185,7 @@ pub fn diff_schemas_filtered(
         if !target_tables.contains_key(src_tbl.name.as_str()) {
             summary.push(format!("+ Missing Table: `{}` (Will CREATE)", src_tbl.name));
             migration_sql.push_str(&format!("-- Create table `{}`\n", src_tbl.name));
-            migration_sql.push_str(&generate_create_table_ddl(src_tbl));
+            migration_sql.push_str(&generate_create_table_ddl_with_dialect(src_tbl, dialect));
             migration_sql.push('\n');
         }
     }
@@ -168,7 +211,10 @@ pub fn diff_schemas_filtered(
                         "+ `{}`: Missing column `{}` (Will ADD)",
                         src_tbl.name, sc.name
                     ));
-                    table_alters.push(format!("ADD COLUMN {}", format_column_def(sc)));
+                    table_alters.push(format!(
+                        "ADD COLUMN {}",
+                        format_column_def_with_dialect(sc, dialect)
+                    ));
                 } else {
                     let tc = tgt_cols[sc.name.as_str()];
                     if sc.data_type.to_uppercase() != tc.data_type.to_uppercase()
@@ -178,7 +224,34 @@ pub fn diff_schemas_filtered(
                             "~ `{}`: Column `{}` definition differs (Will MODIFY)",
                             src_tbl.name, sc.name
                         ));
-                        table_alters.push(format!("MODIFY COLUMN {}", format_column_def(sc)));
+                        match dialect {
+                            Dialect::MySql => {
+                                table_alters.push(format!(
+                                    "MODIFY COLUMN {}",
+                                    format_column_def_with_dialect(sc, dialect)
+                                ));
+                            }
+                            Dialect::Postgres => {
+                                table_alters.push(format!(
+                                    "ALTER COLUMN {} TYPE {}",
+                                    dialect.quote_ident(&sc.name),
+                                    sc.data_type
+                                ));
+                                if sc.is_nullable != tc.is_nullable {
+                                    table_alters.push(format!(
+                                        "ALTER COLUMN {} {} NOT NULL",
+                                        dialect.quote_ident(&sc.name),
+                                        if sc.is_nullable { "DROP" } else { "SET" }
+                                    ));
+                                }
+                            }
+                            Dialect::Sqlite => {
+                                summary.push(format!(
+                                    "! `{}`: SQLite requires table rebuild to alter column `{}`",
+                                    src_tbl.name, sc.name
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -195,18 +268,20 @@ pub fn diff_schemas_filtered(
                         "+ `{}`: Missing FK `{}` (Will ADD)",
                         src_tbl.name, sfk.constraint_name
                     ));
-                    table_alters.push(format!(
-                        "ADD CONSTRAINT `{}` FOREIGN KEY (`{}`) REFERENCES `{}` (`{}`)",
-                        sfk.constraint_name,
-                        sfk.column_name,
-                        sfk.referenced_table,
-                        sfk.referenced_column
-                    ));
+                    if dialect != Dialect::Sqlite {
+                        table_alters.push(format!(
+                            "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                            dialect.quote_ident(&sfk.constraint_name),
+                            dialect.quote_ident(&sfk.column_name),
+                            dialect.quote_ident(&sfk.referenced_table),
+                            dialect.quote_ident(&sfk.referenced_column)
+                        ));
+                    }
                 }
             }
 
             // Check missing indexes
-            let mut src_index_cols: HashMap<&str, (bool, Vec<&str>)> = HashMap::new();
+            let mut src_index_cols: BTreeMap<&str, (bool, Vec<&str>)> = BTreeMap::new();
             for idx in &src_tbl.indexes {
                 if idx.index_name.eq_ignore_ascii_case("PRIMARY") {
                     continue;
@@ -214,7 +289,9 @@ pub fn diff_schemas_filtered(
                 let entry = src_index_cols
                     .entry(idx.index_name.as_str())
                     .or_insert((!idx.non_unique, Vec::new()));
-                entry.1.push(idx.column_name.as_str());
+                if !entry.1.contains(&idx.column_name.as_str()) {
+                    entry.1.push(idx.column_name.as_str());
+                }
             }
 
             let tgt_idx_names: HashSet<&str> = tgt_tbl
@@ -223,6 +300,7 @@ pub fn diff_schemas_filtered(
                 .map(|i| i.index_name.as_str())
                 .collect();
 
+            let mut standalone_idx_stmts = Vec::new();
             for (idx_name, (is_unique, cols)) in src_index_cols {
                 if !tgt_idx_names.contains(idx_name) {
                     summary.push(format!(
@@ -232,20 +310,45 @@ pub fn diff_schemas_filtered(
                     let u = if is_unique { "UNIQUE " } else { "" };
                     let cols_str = cols
                         .iter()
-                        .map(|c| format!("`{c}`"))
+                        .map(|c| dialect.quote_ident(c))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    table_alters.push(format!("ADD {}INDEX `{}` ({})", u, idx_name, cols_str));
+                    if dialect == Dialect::MySql {
+                        table_alters.push(format!(
+                            "ADD {u}INDEX {} ({cols_str})",
+                            dialect.quote_ident(idx_name)
+                        ));
+                    } else {
+                        standalone_idx_stmts.push(format!(
+                            "CREATE {u}INDEX {} ON {} ({cols_str});",
+                            dialect.quote_ident(idx_name),
+                            dialect.quote_ident(&src_tbl.name)
+                        ));
+                    }
                 }
             }
 
             if !table_alters.is_empty() {
                 migration_sql.push_str(&format!("-- Alter table `{}`\n", src_tbl.name));
-                migration_sql.push_str(&format!(
-                    "ALTER TABLE `{}`\n  {};\n\n",
-                    src_tbl.name,
-                    table_alters.join(",\n  ")
-                ));
+                if dialect == Dialect::Sqlite {
+                    for alt in table_alters {
+                        migration_sql.push_str(&format!(
+                            "ALTER TABLE {} {alt};\n",
+                            dialect.quote_ident(&src_tbl.name)
+                        ));
+                    }
+                    migration_sql.push('\n');
+                } else {
+                    migration_sql.push_str(&format!(
+                        "ALTER TABLE {}\n  {};\n\n",
+                        dialect.quote_ident(&src_tbl.name),
+                        table_alters.join(",\n  ")
+                    ));
+                }
+            }
+            for stmt in standalone_idx_stmts {
+                migration_sql.push_str(&stmt);
+                migration_sql.push('\n');
             }
         }
     }

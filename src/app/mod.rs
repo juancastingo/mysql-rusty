@@ -30,16 +30,15 @@ use crate::config::{
     TrashedConnection,
 };
 use crate::data_diff::{DataDiffReport, RowDiffStatus, compute_data_diff};
-use crate::db::{ActiveSession, DatabaseSchema, PendingCellEdit, QueryResult};
+use crate::db::{ActiveSession, CellValue, DatabaseSchema, PendingCellEdit, QueryResult};
 use crate::er_diagram::ErCanvasState;
 use crate::export::{
     format_column_as_js_array, format_column_as_sql_in, format_rows_as_json,
-    format_rows_as_sql_insert, format_rows_as_sql_update, format_table_create_ddl,
-    generate_csv_import_sql, generate_table_dump_sql, inspect_csv_content,
-    parse_csv_to_batch_insert, save_string_to_path, to_csv_string, to_json_string,
-    to_markdown_table, to_sql_inserts,
+    format_rows_as_sql_insert, format_rows_as_sql_update, generate_csv_import_sql,
+    generate_table_dump_sql, inspect_csv_content, parse_csv_to_batch_insert, save_string_to_path,
+    to_csv_string, to_json_string, to_markdown_table, to_sql_inserts,
 };
-use crate::schema_diff::{SchemaDiffReport, diff_schemas};
+use crate::schema_diff::SchemaDiffReport;
 use crate::syntax::{
     apply_limit_to_sql, detect_current_limit, expand_sql_macro_with_cursor, extract_sql_parameters,
     extract_statement_at_cursor, format_sql_pretty, highlight_sql_with_palette,
@@ -59,12 +58,13 @@ use uuid::Uuid;
 
 pub struct MysqlRustyApp {
     rt: Arc<Runtime>,
-    tx: UnboundedSender<AsyncEvent>,
+    tx: EventSender,
     rx: UnboundedReceiver<AsyncEvent>,
 
     config: AppConfig,
     active_profile_id: Option<String>,
     active_session: Option<Arc<ActiveSession>>,
+    connecting_profile_ids: std::collections::HashSet<String>,
     databases: Vec<String>,
     active_database: String,
     schemas: HashMap<String, Arc<DatabaseSchema>>,
@@ -91,6 +91,7 @@ pub struct MysqlRustyApp {
     is_inline_ai_loading: bool,
 
     testing_connection: bool,
+    test_conn_req_id: u64,
     test_connection_result: Option<Result<String, String>>,
 
     status_banner: String,
@@ -99,12 +100,13 @@ pub struct MysqlRustyApp {
     show_safety_modal: bool,
     safety_warning_msg: String,
     pending_safe_sql: String,
+    pending_safety_action: Option<PendingSafetyAction>,
 
     // Schema Diff & Sync modal
     show_schema_diff_modal: bool,
-    diff_source_ws_idx: Option<usize>,
+    diff_source_ws_id: Option<Uuid>,
     diff_source_db: String,
-    diff_target_ws_idx: Option<usize>,
+    diff_target_ws_id: Option<Uuid>,
     diff_target_db: String,
     diff_excluded_tables: std::collections::HashSet<String>,
     diff_table_filter: String,
@@ -113,7 +115,9 @@ pub struct MysqlRustyApp {
 
     // Mock Data Generator modal
     show_mock_data_modal: bool,
+    mock_data_target_db: Option<String>,
     mock_data_target_table: Option<String>,
+    table_designer_db: Option<String>,
     mock_data_row_count: usize,
     mock_gen_config: Option<crate::mock_gen::MockGenConfig>,
     mock_gen_loading_fks: bool,
@@ -133,6 +137,7 @@ pub struct MysqlRustyApp {
     // Live Server Monitoring History
     qps_history: Vec<[f64; 2]>,
     threads_history: Vec<[f64; 2]>,
+    metrics_sample_counter: u64,
     last_poll_instant: Option<std::time::Instant>,
     last_questions_count: Option<u64>,
 
@@ -150,6 +155,7 @@ pub struct MysqlRustyApp {
     server_variables: Vec<(String, String)>,
     server_variables_filter: String,
     is_loading_variables: bool,
+    server_variables_attempted: bool,
     server_admin_subtab: ServerAdminSubtab,
 
     // Command Palette (Ctrl+K / Ctrl+P)
@@ -178,10 +184,10 @@ pub struct MysqlRustyApp {
     // Data Diff Modal (Table/Environment row comparison)
     show_data_diff_modal: bool,
     data_diff_batch_mode: bool,
-    data_diff_source_ws_idx: Option<usize>,
+    data_diff_source_ws_id: Option<Uuid>,
     data_diff_source_db: String,
     data_diff_source_table: String,
-    data_diff_target_ws_idx: Option<usize>,
+    data_diff_target_ws_id: Option<Uuid>,
     data_diff_target_db: String,
     data_diff_target_table: String,
     data_diff_key_col: usize,
@@ -214,7 +220,7 @@ pub struct MysqlRustyApp {
     // Connection Keepalive & Auto-Reconnect (#13)
     connection_lost: Option<String>,
     last_keepalive_ping: std::time::Instant,
-    pending_retry_query: Option<(String, String, Option<usize>)>,
+    pending_retry_query: Option<(Option<Uuid>, String, String, Option<usize>)>,
     auto_retry_attempted: bool,
 
     // SQLite Query History (#15)
@@ -237,6 +243,7 @@ pub struct MysqlRustyApp {
     slow_queries_enabled: Option<bool>,
     slow_queries_result: Option<QueryResult>,
     slow_queries_loading: bool,
+    slow_queries_attempted: bool,
     slow_queries_only_current_db: bool,
     slow_queries_limit: usize,
     slow_queries_confirm_reset: bool,
@@ -248,6 +255,7 @@ pub struct MysqlRustyApp {
     // Users & Privileges (#36)
     users_list: Vec<crate::db::UserInfo>,
     users_loading: bool,
+    users_attempted: bool,
     users_error: Option<String>,
     selected_user_idx: Option<usize>,
     user_original_privs: std::collections::HashSet<String>,
@@ -258,7 +266,17 @@ pub struct MysqlRustyApp {
     user_form_host: String,
     user_form_plugin: String,
     user_form_password: String,
-    user_form_expire: bool,
+    user_confirm_drop: Option<(String, String)>,
+
+    // UI polish state
+    next_tab_number: usize,
+    editor_height: f32,
+    ai_settings_backup: Option<(
+        crate::config::AiConfig,
+        crate::config::UiSettings,
+        crate::config::QuerySettings,
+    )>,
+    mock_preview_cache: Option<(u64, String)>,
 
     // UI Theme & Scale (#26)
     last_applied_theme: Option<(
@@ -289,9 +307,13 @@ pub struct MysqlRustyApp {
 impl MysqlRustyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
         configure_fonts(&cc.egui_ctx);
-        let (tx, rx) = unbounded_channel();
+        let (raw_tx, rx) = unbounded_channel();
+        let tx = EventSender::new(raw_tx, cc.egui_ctx.clone());
         let mut config = AppConfig::load();
         crate::apply_locale(&config.ui.language);
+        let has_existing_activity = !config.history.is_empty()
+            || !config.scratchpads.is_empty()
+            || config.connections.len() > 2;
         let history_store = match crate::history::HistoryStore::open(&AppConfig::history_db_path())
         {
             Ok(store) => {
@@ -310,7 +332,7 @@ impl MysqlRustyApp {
                             error: None,
                         });
                     }
-                    let _ = config.save();
+                    let _ = config.save_preferences();
                 }
                 let _ = store.prune(config.query.history_retention);
                 Some(Arc::new(store))
@@ -338,12 +360,9 @@ impl MysqlRustyApp {
         };
 
         let keymap = crate::shortcuts::Keymap::from_overrides(&config.keybindings);
-        let has_existing_activity = !config.history.is_empty()
-            || !config.scratchpads.is_empty()
-            || config.connections.len() > 2;
         if !config.onboarding_completed && has_existing_activity {
             config.onboarding_completed = true;
-            let _ = config.save();
+            let _ = config.save_preferences();
         }
         let tour = crate::tour::TourState {
             show_welcome: !config.onboarding_completed,
@@ -357,6 +376,7 @@ impl MysqlRustyApp {
             config,
             active_profile_id: None,
             active_session: None,
+            connecting_profile_ids: std::collections::HashSet::new(),
             databases: Vec::new(),
             active_database: String::new(),
             schemas: HashMap::new(),
@@ -383,17 +403,19 @@ impl MysqlRustyApp {
             is_chat_loading: false,
             is_inline_ai_loading: false,
             testing_connection: false,
+            test_conn_req_id: 0,
             test_connection_result: None,
             status_banner: "Ready — Select a connection to begin.".to_string(),
 
             show_safety_modal: false,
             safety_warning_msg: String::new(),
             pending_safe_sql: String::new(),
+            pending_safety_action: None,
 
             show_schema_diff_modal: false,
-            diff_source_ws_idx: None,
+            diff_source_ws_id: None,
             diff_source_db: String::new(),
-            diff_target_ws_idx: None,
+            diff_target_ws_id: None,
             diff_target_db: String::new(),
             diff_excluded_tables: std::collections::HashSet::new(),
             diff_table_filter: String::new(),
@@ -401,7 +423,9 @@ impl MysqlRustyApp {
             current_diff_report: None,
 
             show_mock_data_modal: false,
+            mock_data_target_db: None,
             mock_data_target_table: None,
+            table_designer_db: None,
             mock_data_row_count: 25,
             mock_gen_config: None,
             mock_gen_loading_fks: false,
@@ -419,6 +443,7 @@ impl MysqlRustyApp {
 
             qps_history: Vec::new(),
             threads_history: Vec::new(),
+            metrics_sample_counter: 0,
             last_applied_theme: None,
             show_sidebar: true,
             zen_mode: false,
@@ -442,6 +467,7 @@ impl MysqlRustyApp {
             server_variables: Vec::new(),
             server_variables_filter: String::new(),
             is_loading_variables: false,
+            server_variables_attempted: false,
             server_admin_subtab: ServerAdminSubtab::OverviewAndMetrics,
             show_command_palette: false,
             command_palette_query: String::new(),
@@ -458,10 +484,10 @@ impl MysqlRustyApp {
             fk_lookup_cache: HashMap::new(),
             show_data_diff_modal: false,
             data_diff_batch_mode: false,
-            data_diff_source_ws_idx: None,
+            data_diff_source_ws_id: None,
             data_diff_source_db: String::new(),
             data_diff_source_table: String::new(),
-            data_diff_target_ws_idx: None,
+            data_diff_target_ws_id: None,
             data_diff_target_db: String::new(),
             data_diff_target_table: String::new(),
             data_diff_key_col: 0,
@@ -505,6 +531,7 @@ impl MysqlRustyApp {
             slow_queries_enabled: None,
             slow_queries_result: None,
             slow_queries_loading: false,
+            slow_queries_attempted: false,
             slow_queries_only_current_db: false,
             slow_queries_limit: 50,
             slow_queries_confirm_reset: false,
@@ -512,6 +539,7 @@ impl MysqlRustyApp {
             routine_call_modal: None,
             users_list: Vec::new(),
             users_loading: false,
+            users_attempted: false,
             users_error: None,
             selected_user_idx: None,
             user_original_privs: std::collections::HashSet::new(),
@@ -522,30 +550,39 @@ impl MysqlRustyApp {
             user_form_host: "%".to_string(),
             user_form_plugin: "caching_sha2_password".to_string(),
             user_form_password: String::new(),
-            user_form_expire: false,
+            user_confirm_drop: None,
+            next_tab_number: 2,
+            editor_height: 240.0,
+            ai_settings_backup: None,
+            mock_preview_cache: None,
         }
     }
 }
 
 impl eframe::App for MysqlRustyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.tour.anchor_rects = [None; 5];
         self.apply_ui_theme_and_scale(ui.ctx());
         self.process_async_events();
 
         // Debounced SQLite History Refresh (200ms)
-        if self.history_dirty
-            && self
+        if self.history_dirty {
+            if self
                 .history_last_input
                 .map(|t| t.elapsed().as_millis() >= 200)
                 .unwrap_or(true)
-        {
-            self.history_dirty = false;
-            self.history_last_input = None;
-            self.refresh_history();
+            {
+                self.history_dirty = false;
+                self.history_last_input = None;
+                self.refresh_history();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
         }
 
         // Periodic Connection Keepalive Ping (every 60 seconds)
-        if self.active_session.is_some()
+        if let Some(ws_id) = self.active_workspace_id()
             && self.connection_lost.is_none()
             && self.last_keepalive_ping.elapsed().as_secs() >= 60
         {
@@ -553,8 +590,11 @@ impl eframe::App for MysqlRustyApp {
             if let Some(session) = self.active_session.clone() {
                 let tx = self.tx.clone();
                 self.rt.spawn(async move {
-                    let res = session.ping().await.map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(AsyncEvent::KeepaliveResult(res));
+                    let result = session.ping().await.map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AsyncEvent::KeepaliveResult {
+                        workspace_id: ws_id,
+                        result,
+                    });
                 });
             }
         }
@@ -585,13 +625,14 @@ impl eframe::App for MysqlRustyApp {
                             .map(|p| p.to_string_lossy().into_owned()),
                     })
                     .collect();
-                let _ = self.config.save();
+                let _ = self.config.save_preferences();
             }
         }
 
         // Global keyboard shortcuts (#27)
         let is_modal_open = self.is_any_modal_open();
-        if !is_modal_open {
+        let is_rebinding = self.rebinding_action.is_some();
+        if !is_modal_open && !is_rebinding {
             let mut global_run_stmt = false;
             let mut global_run_query = false;
             let mut global_format_sql = false;
@@ -600,10 +641,7 @@ impl eframe::App for MysqlRustyApp {
             let mut toggle_sidebar = false;
 
             ui.ctx().input_mut(|i| {
-                let is_ctrl = i.modifiers.ctrl || i.modifiers.command;
-                let is_shift = i.modifiers.shift;
-
-                if is_ctrl && !is_shift && i.consume_key(Modifiers::NONE, Key::B) {
+                if i.consume_key(Modifiers::COMMAND, Key::B) {
                     toggle_sidebar = true;
                 } else if self
                     .keymap
@@ -613,13 +651,13 @@ impl eframe::App for MysqlRustyApp {
                 } else if self
                     .keymap
                     .consume(i, crate::shortcuts::Action::CommandPalette)
-                    || (is_ctrl && i.consume_key(Modifiers::NONE, Key::P))
+                    || i.consume_key(Modifiers::COMMAND, Key::P)
                 {
                     toggle_palette = true;
                 } else if self
                     .keymap
                     .consume(i, crate::shortcuts::Action::RunStatement)
-                    || (is_shift && i.consume_key(Modifiers::NONE, Key::F5))
+                    || i.consume_key(Modifiers::SHIFT, Key::F5)
                 {
                     global_run_stmt = true;
                 } else if self.keymap.consume(i, crate::shortcuts::Action::RunQuery)
@@ -650,6 +688,7 @@ impl eframe::App for MysqlRustyApp {
                 self.execute_current_tab_query(None);
             } else if global_format_sql && let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
                 tab.sql = format_sql_pretty(&tab.sql);
+                tab.mark_sql_mutated();
                 let label = self.keymap.label(crate::shortcuts::Action::FormatSql);
                 self.status_banner = format!("Formatted SQL query ({label}).");
             }
@@ -661,21 +700,11 @@ impl eframe::App for MysqlRustyApp {
                 .request_repaint_after(std::time::Duration::from_millis(80));
         }
 
-        let ai_triggered = ui.ctx().input_mut(|i| {
-            let is_ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let has_space_press = i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: Key::Space,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-            if is_ctrl && has_space_press {
-                i.events.retain(|e| {
-                    !matches!(
+        let ai_triggered = if !is_modal_open && !is_rebinding {
+            ui.ctx().input_mut(|i| {
+                let is_ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let has_space_press = i.events.iter().any(|e| {
+                    matches!(
                         e,
                         egui::Event::Key {
                             key: Key::Space,
@@ -684,17 +713,32 @@ impl eframe::App for MysqlRustyApp {
                         }
                     )
                 });
-                true
-            } else {
-                false
-            }
-        });
+                if is_ctrl && has_space_press {
+                    i.events.retain(|e| {
+                        !matches!(
+                            e,
+                            egui::Event::Key {
+                                key: Key::Space,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                    true
+                } else {
+                    false
+                }
+            })
+        } else {
+            false
+        };
         if ai_triggered {
             self.trigger_inline_ai_completion();
         }
 
         // Debounced automatic inline AI completion (new edits supersede in-flight requests via inline_req_id)
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
+        if !is_modal_open
+            && let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
             && let Some(instant) = tab.last_edit_instant
         {
             if !self.config.ai.enable_inline_autocomplete {
@@ -764,9 +808,154 @@ impl eframe::App for MysqlRustyApp {
         self.render_restore_modal(&ctx);
         self.render_routine_call_modal(&ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Persist latest scratchpads without touching the OS keyring on exit
+        self.config.scratchpads = self
+            .tabs
+            .iter()
+            .map(|t| SavedScratchpad {
+                title: t.title.clone(),
+                sql: t.sql.clone(),
+                file_path: t
+                    .file_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            })
+            .collect();
+        let _ = self.config.save_preferences();
+
+        // Cancel any in-flight queries and background backup/restore jobs
+        for tab in &mut self.tabs {
+            if let Some(handle) = tab.task_abort_handle.take() {
+                handle.abort();
+            }
+        }
+        for ws in &mut self.open_workspaces {
+            for tab in &mut ws.tabs {
+                if let Some(handle) = tab.task_abort_handle.take() {
+                    handle.abort();
+                }
+            }
+        }
+        if let Some(m) = self.backup_modal.as_ref()
+            && let Some(cancel) = m.cancel.as_ref()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(m) = self.restore_modal.as_ref()
+            && let Some(cancel) = m.cancel.as_ref()
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl MysqlRustyApp {
+    pub(crate) fn active_workspace_id(&self) -> Option<Uuid> {
+        self.active_workspace_idx
+            .and_then(|idx| self.open_workspaces.get(idx))
+            .map(|ws| ws.id)
+    }
+
+    pub(crate) fn next_query_tab_title_prefix(&mut self, prefix: &str) -> String {
+        loop {
+            let n = self.next_tab_number;
+            self.next_tab_number = self.next_tab_number.saturating_add(1);
+            let candidate = format!("{prefix} {n}");
+            if !self.tabs.iter().any(|t| t.title == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    pub(crate) fn find_tab_mut(
+        &mut self,
+        workspace_id: Option<Uuid>,
+        tab_id: &str,
+    ) -> Option<(&mut QueryTab, bool)> {
+        let active_ws_id = self.active_workspace_id();
+        if workspace_id == active_ws_id {
+            let active_tab_idx = self.active_tab_idx;
+            if let Some((idx, tab)) = self
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, t)| t.id == tab_id)
+            {
+                return Some((tab, idx == active_tab_idx));
+            }
+        }
+        if let Some(ws_id) = workspace_id
+            && let Some(ws) = self.open_workspaces.iter_mut().find(|w| w.id == ws_id)
+            && let Some(tab) = ws.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            return Some((tab, false));
+        }
+        None
+    }
+
+    pub(crate) fn reset_transient_session_state(&mut self) {
+        self.server_status_metrics.clear();
+        self.server_processes = None;
+        self.is_server_admin_loading = false;
+        self.qps_history.clear();
+        self.threads_history.clear();
+        self.metrics_sample_counter = 0;
+        self.last_poll_instant = None;
+        self.last_questions_count = None;
+        self.server_variables.clear();
+        self.server_variables_filter.clear();
+        self.is_loading_variables = false;
+        self.server_variables_attempted = false;
+        self.slow_queries_enabled = None;
+        self.slow_queries_result = None;
+        self.slow_queries_loading = false;
+        self.slow_queries_attempted = false;
+        self.slow_queries_confirm_reset = false;
+        self.slow_queries_error = None;
+        self.users_list.clear();
+        self.users_loading = false;
+        self.users_attempted = false;
+        self.users_error = None;
+        self.selected_user_idx = None;
+        self.user_original_privs.clear();
+        self.user_edited_privs.clear();
+        self.user_raw_grants.clear();
+        self.user_new_mode = false;
+        self.user_form_name.clear();
+        self.user_form_host = "%".to_string();
+        self.user_form_plugin = "caching_sha2_password".to_string();
+        self.user_form_password.clear();
+        self.user_confirm_drop = None;
+        self.mock_preview_cache = None;
+        self.connection_lost = None;
+        self.pending_retry_query = None;
+        self.auto_retry_attempted = false;
+        self.fk_lookup_cache.clear();
+        self.show_safety_modal = false;
+        self.safety_warning_msg.clear();
+        self.pending_safe_sql.clear();
+        self.pending_safety_action = None;
+        self.table_designer_draft = None;
+        self.table_designer_db = None;
+        self.table_action_modal = None;
+        self.table_info_modal = None;
+        self.routine_call_modal = None;
+        self.mock_gen_config = None;
+        self.mock_gen_loading_fks = false;
+        self.mock_data_target_db = None;
+        self.mock_data_target_table = None;
+        self.show_mock_data_modal = false;
+        self.dump_preview_sql.clear();
+        self.dump_selected_tables.clear();
+        self.dump_is_busy = false;
+        self.show_sql_dump_modal = false;
+        self.renaming_tab_idx = None;
+        self.rename_tab_buffer.clear();
+        self.cell_inspector = None;
+    }
+
     pub(crate) fn is_any_modal_open(&self) -> bool {
         self.show_connection_modal
             || self.show_ai_settings_modal
@@ -789,5 +978,6 @@ impl MysqlRustyApp {
             || self.backup_modal.is_some()
             || self.restore_modal.is_some()
             || self.routine_call_modal.is_some()
+            || self.tour.show_welcome
     }
 }

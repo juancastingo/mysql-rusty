@@ -654,6 +654,7 @@ fn demo_users_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM users".into(),
         database: "ecommerce_prod".into(),
         columns: vec![
@@ -719,6 +720,7 @@ fn demo_products_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM products".into(),
         database: "ecommerce_prod".into(),
         columns: vec![
@@ -786,6 +788,7 @@ fn demo_orders_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM orders".into(),
         database: "ecommerce_prod".into(),
         columns: vec![
@@ -838,6 +841,7 @@ fn demo_order_items_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM order_items".into(),
         database: "ecommerce_prod".into(),
         columns: vec![
@@ -883,6 +887,7 @@ fn demo_payments_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM payments".into(),
         database: "ecommerce_prod".into(),
         columns: vec![
@@ -931,6 +936,7 @@ fn demo_events_daily_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM events_daily".into(),
         database: "analytics_dw".into(),
         columns: vec![
@@ -943,8 +949,8 @@ fn demo_events_daily_table() -> QueryResult {
         affected_rows: 0,
         last_insert_id: None,
         duration_ms: 1,
-        editable_table: Some("events_daily".into()),
-        primary_key_column: Some("event_date".into()),
+        editable_table: None,
+        primary_key_column: None,
         status_message: "4 rows returned in 1 ms (Sandbox)".into(),
         truncated: false,
     }
@@ -969,6 +975,7 @@ fn demo_pageviews_summary_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM pageviews_summary".into(),
         database: "analytics_dw".into(),
         columns: vec!["path".into(), "views".into(), "avg_time_sec".into()],
@@ -1011,6 +1018,7 @@ fn demo_tables_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM information_schema.TABLES".into(),
         database: "information_schema".into(),
         columns: vec![
@@ -1058,6 +1066,7 @@ fn demo_columns_table() -> QueryResult {
         ],
     ];
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT * FROM information_schema.COLUMNS".into(),
         database: "information_schema".into(),
         columns: vec![
@@ -1096,17 +1105,156 @@ pub(crate) fn execute_demo_query(
     Ok(res)
 }
 
+fn strip_leading_sql_comments(sql: &str) -> &str {
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(idx) => rest[idx + 1..].trim_start(),
+                None => "",
+            };
+        } else if let Some(rest) = s.strip_prefix('#') {
+            s = match rest.find('\n') {
+                Some(idx) => rest[idx + 1..].trim_start(),
+                None => "",
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(idx) => rest[idx + 2..].trim_start(),
+                None => "",
+            };
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn apply_demo_where(result: &mut QueryResult, where_clause: &str) {
+    // Support simple `<col> = <val>` predicates joined by AND with exact column-name matching.
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let chars: Vec<char> = where_clause.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            in_single = !in_single;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && (i == 0 || chars[i - 1].is_whitespace())
+            && chars
+                .get(i..i + 3)
+                .is_some_and(|w| w.iter().collect::<String>().eq_ignore_ascii_case("AND"))
+            && chars.get(i + 3).is_some_and(|c| c.is_whitespace())
+        {
+            parts.push(std::mem::take(&mut cur));
+            i += 3;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+
+    for part in parts {
+        let part = part.trim().trim_end_matches(';').trim();
+        let Some((lhs, rhs)) = part.split_once('=') else {
+            continue;
+        };
+        let col_name = lhs
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '`' || c == '"');
+        let Some(col_idx) = result
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(col_name))
+        else {
+            continue;
+        };
+        let raw_val = rhs.trim();
+        let is_quoted = raw_val.len() >= 2 && raw_val.starts_with('\'') && raw_val.ends_with('\'');
+        if is_quoted {
+            let unquoted = raw_val[1..raw_val.len() - 1].replace("''", "'");
+            result.rows.retain(|r| {
+                r.get(col_idx)
+                    .is_some_and(|c| c.display_text().eq_ignore_ascii_case(&unquoted))
+            });
+        } else if let Ok(iv) = raw_val.parse::<i64>() {
+            result.rows.retain(|r| match r.get(col_idx) {
+                Some(CellValue::Integer(n)) => *n == iv,
+                Some(CellValue::Float(f)) => (*f - iv as f64).abs() < f64::EPSILON,
+                _ => false,
+            });
+        } else if let Ok(fv) = raw_val.parse::<f64>() {
+            result.rows.retain(|r| match r.get(col_idx) {
+                Some(CellValue::Float(f)) => (*f - fv).abs() < 1e-9,
+                Some(CellValue::Integer(n)) => (*n as f64 - fv).abs() < 1e-9,
+                _ => false,
+            });
+        } else if raw_val.eq_ignore_ascii_case("true") || raw_val.eq_ignore_ascii_case("false") {
+            let target = raw_val.to_ascii_lowercase();
+            result.rows.retain(|r| {
+                r.get(col_idx)
+                    .is_some_and(|c| c.display_text().eq_ignore_ascii_case(&target))
+            });
+        }
+    }
+}
+
+fn parse_demo_limit_offset(lower_after_limit: &str) -> (usize, Option<usize>) {
+    let clean = lower_after_limit
+        .split(';')
+        .next()
+        .unwrap_or(lower_after_limit)
+        .trim();
+    if let Some((a, b)) = clean.split_once(',') {
+        let offset = a.trim().parse::<usize>().unwrap_or(0);
+        let count = b
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<usize>().ok());
+        return (offset, count);
+    }
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    let count = tokens.first().and_then(|s| s.parse::<usize>().ok());
+    let offset = if tokens.get(1).is_some_and(|t| *t == "offset") {
+        tokens
+            .get(2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (offset, count)
+}
+
 fn execute_demo_query_inner(
     store: &DemoStore,
     database: &str,
     sql: &str,
-    _schema: Option<&DatabaseSchema>,
+    schema: Option<&DatabaseSchema>,
 ) -> Result<QueryResult> {
-    let lower = sql.to_lowercase();
-    let guard = store.tables.lock().unwrap();
+    let stripped = strip_leading_sql_comments(sql);
+    let lower = stripped.to_lowercase();
+    let guard = store
+        .tables
+        .lock()
+        .map_err(|_| anyhow!("Demo table store poisoned"))?;
 
     if lower.starts_with("show databases") || lower.starts_with("show schemas") {
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec!["Database".into()],
@@ -1130,13 +1278,21 @@ fn execute_demo_query_inner(
         let tables_list = match database {
             "analytics_dw" => vec!["events_daily", "pageviews_summary"],
             "information_schema" => vec!["COLUMNS", "TABLES"],
-            _ => vec!["users", "products", "orders", "order_items", "payments"],
+            _ => vec![
+                "users",
+                "products",
+                "orders",
+                "order_items",
+                "payments",
+                "v_high_value_orders",
+            ],
         };
         let rows = tables_list
             .into_iter()
             .map(|t| vec![CellValue::Text(t.into())])
             .collect();
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec![col],
@@ -1152,10 +1308,11 @@ fn execute_demo_query_inner(
     }
 
     if lower.starts_with("use ") {
-        let target = sql[4..]
+        let target = stripped[4..]
             .trim()
             .trim_matches(|c| c == ';' || c == '`' || c == ' ');
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: target.to_string(),
             columns: vec![],
@@ -1172,6 +1329,7 @@ fn execute_demo_query_inner(
 
     if lower.starts_with("select database()") {
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec!["DATABASE()".into()],
@@ -1188,6 +1346,7 @@ fn execute_demo_query_inner(
 
     if lower.starts_with("explain") {
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec![
@@ -1233,19 +1392,36 @@ fn execute_demo_query_inner(
     }
 
     if lower.starts_with("show create table") {
-        let tbl = sql
+        let tbl = stripped
             .split_whitespace()
             .last()
             .unwrap_or("users")
-            .trim_matches(|c| c == '`' || c == ';');
-        let ddl = format!(
-            "CREATE TABLE `{tbl}` (\n  `id` bigint unsigned NOT NULL AUTO_INCREMENT,\n  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
-        );
+            .trim_matches(|c| c == '`' || c == '"' || c == ';')
+            .rsplit('.')
+            .next()
+            .unwrap_or("users");
+        let built = schema
+            .cloned()
+            .unwrap_or_else(|| build_demo_schema(database));
+        let Some(tbl_schema) = built
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(tbl))
+        else {
+            return Err(anyhow!(
+                "Table `{database}.{tbl}` doesn't exist in Sandbox."
+            ));
+        };
+        let ddl = crate::export::format_table_create_ddl(tbl_schema);
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec!["Table".into(), "Create Table".into()],
-            rows: vec![vec![CellValue::Text(tbl.into()), CellValue::Text(ddl)]],
+            rows: vec![vec![
+                CellValue::Text(tbl_schema.name.clone()),
+                CellValue::Text(ddl),
+            ]],
             affected_rows: 0,
             last_insert_id: None,
             duration_ms: 1,
@@ -1256,9 +1432,68 @@ fn execute_demo_query_inner(
         });
     }
 
+    // Route DML/DDL statements BEFORE SELECT/table matching so e.g. `DELETE FROM users` isn't misread as SELECT * FROM users.
+    if lower.starts_with("insert into")
+        || lower.starts_with("update ")
+        || lower.starts_with("delete from")
+    {
+        return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
+            sql: sql.to_string(),
+            database: database.to_string(),
+            columns: vec![],
+            rows: vec![],
+            affected_rows: 1,
+            last_insert_id: if lower.starts_with("insert into") {
+                Some(101)
+            } else {
+                None
+            },
+            duration_ms: 1,
+            editable_table: None,
+            primary_key_column: None,
+            status_message: format!(
+                "1 row affected at {} (Sandbox — simulated DML)",
+                chrono::Local::now().format("%H:%M:%S")
+            ),
+            truncated: false,
+        });
+    }
+
+    if lower.starts_with("create ")
+        || lower.starts_with("alter ")
+        || lower.starts_with("drop ")
+        || lower.starts_with("truncate ")
+    {
+        return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
+            sql: sql.to_string(),
+            database: database.to_string(),
+            columns: vec![],
+            rows: vec![],
+            affected_rows: 0,
+            last_insert_id: None,
+            duration_ms: 2,
+            editable_table: None,
+            primary_key_column: None,
+            status_message: format!(
+                "Query OK, 0 rows affected at {} (Sandbox — simulated DDL)",
+                chrono::Local::now().format("%H:%M:%S")
+            ),
+            truncated: false,
+        });
+    }
+
+    // Only SELECT statements are handled by the read paths below.
+    if !lower.starts_with("select") {
+        return Err(anyhow!(
+            "Unsupported SQL statement in Sandbox Demo mode. Try SELECT, SHOW, EXPLAIN, INSERT, UPDATE, DELETE, or DDL."
+        ));
+    }
+
     // Check for scalar / function expressions like SELECT 1, SELECT NOW(), SELECT VERSION()
-    if lower.starts_with("select") && !lower.contains("from") {
-        let expr = sql.trim()[6..].trim().trim_end_matches(';');
+    if !lower.contains("from") {
+        let expr = stripped[6..].trim().trim_end_matches(';');
         let (col_name, val) = match expr.to_lowercase().as_str() {
             "version()" | "@@version" => (
                 "VERSION()",
@@ -1275,6 +1510,7 @@ fn execute_demo_query_inner(
             _ => (expr, CellValue::Text(expr.to_string())),
         };
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec![col_name.to_string()],
@@ -1288,13 +1524,13 @@ fn execute_demo_query_inner(
                 "1 row in set at {} (Sandbox)",
                 chrono::Local::now().format("%H:%M:%S")
             ),
-
             truncated: false,
         });
     }
 
     if lower.contains("join") && lower.contains("users") && lower.contains("orders") {
         return Ok(QueryResult {
+            result_id: crate::db::next_result_id(),
             sql: sql.to_string(),
             database: database.to_string(),
             columns: vec![
@@ -1340,9 +1576,105 @@ fn execute_demo_query_inner(
                 "3 aggregated rows in 3 ms at {} (Sandbox)",
                 chrono::Local::now().format("%H:%M:%S")
             ),
-
             truncated: false,
         });
+    }
+
+    // View support: v_high_value_orders
+    if lower.contains("v_high_value_orders")
+        && let Some(orders) = guard.get("orders")
+    {
+        let keep_cols = ["id", "user_id", "total_amount", "status"];
+        let indices: Vec<usize> = keep_cols
+            .iter()
+            .filter_map(|cn| {
+                orders
+                    .columns
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(cn))
+            })
+            .collect();
+        let amount_idx = orders
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("total_amount"));
+        let rows: Vec<Vec<CellValue>> = orders
+            .rows
+            .iter()
+            .filter(|r| {
+                amount_idx.and_then(|i| r.get(i)).is_some_and(|v| match v {
+                    CellValue::Float(f) => *f >= 100.0,
+                    CellValue::Integer(n) => *n >= 100,
+                    _ => false,
+                })
+            })
+            .map(|r| {
+                indices
+                    .iter()
+                    .map(|&i| r.get(i).cloned().unwrap_or(CellValue::Null))
+                    .collect()
+            })
+            .collect();
+        let mut view_res = QueryResult {
+            result_id: crate::db::next_result_id(),
+            sql: sql.to_string(),
+            database: database.to_string(),
+            columns: keep_cols.iter().map(|s| s.to_string()).collect(),
+            rows,
+            affected_rows: 0,
+            last_insert_id: None,
+            duration_ms: 1,
+            editable_table: None,
+            primary_key_column: None,
+            status_message: String::new(),
+            truncated: false,
+        };
+        if let Some((_, where_part)) = lower.split_once(" where ") {
+            let where_clean = where_part
+                .split("order by")
+                .next()
+                .unwrap_or(where_part)
+                .split("limit")
+                .next()
+                .unwrap_or(where_part);
+            apply_demo_where(&mut view_res, where_clean);
+        }
+        if lower.contains("count(") && !lower.contains("group by") {
+            let total = view_res.rows.len() as i64;
+            return Ok(QueryResult {
+                result_id: crate::db::next_result_id(),
+                sql: sql.to_string(),
+                database: database.to_string(),
+                columns: vec!["COUNT(*)".to_string()],
+                rows: vec![vec![CellValue::Integer(total)]],
+                affected_rows: 0,
+                last_insert_id: None,
+                duration_ms: 1,
+                editable_table: None,
+                primary_key_column: None,
+                status_message: format!(
+                    "1 row in set at {} (Sandbox)",
+                    chrono::Local::now().format("%H:%M:%S")
+                ),
+                truncated: false,
+            });
+        }
+        if let Some((_, limit_part)) = lower.split_once(" limit ") {
+            let (offset, count) = parse_demo_limit_offset(limit_part);
+            if offset > 0 {
+                let start = offset.min(view_res.rows.len());
+                view_res.rows = view_res.rows.split_off(start);
+            }
+            if let Some(lim) = count {
+                view_res.rows.truncate(lim);
+            }
+        }
+        view_res.status_message = format!(
+            "{} row(s) returned in 1 ms at {} (Sandbox)",
+            view_res.rows.len(),
+            chrono::Local::now().format("%H:%M:%S")
+        );
+        return Ok(view_res);
     }
 
     // Direct table matching ordered from longest to shortest name
@@ -1358,14 +1690,37 @@ fn execute_demo_query_inner(
         "columns",
     ];
 
-    // Check for COUNT(*) queries
-    if lower.contains("count(") && !lower.contains("group by") {
-        for &tname in &known_tables {
-            if lower.contains(tname)
-                && let Some(res) = guard.get(tname)
+    for &tname in &known_tables {
+        let matches_from = lower.contains(&format!("from {tname}"))
+            || lower.contains(&format!("from `{tname}`"))
+            || lower.contains(&format!(".{tname}"))
+            || lower.contains(&format!(".`{tname}`"));
+        if matches_from && let Some(res) = guard.get(tname) {
+            let mut cloned = res.clone();
+            cloned.result_id = crate::db::next_result_id();
+            cloned.sql = sql.to_string();
+
+            // Apply WHERE before COUNT(*) and LIMIT
+            if let Some((_, where_part)) = stripped
+                .to_ascii_lowercase()
+                .split_once(" where ")
+                .map(|(l, _)| ((), &stripped[l.len() + 7..]))
             {
-                let total = res.rows.len();
+                let where_lower = where_part.to_ascii_lowercase();
+                let cut_pos = where_lower
+                    .find(" order by ")
+                    .into_iter()
+                    .chain(where_lower.find(" limit "))
+                    .chain(where_lower.find(" group by "))
+                    .min()
+                    .unwrap_or(where_part.len());
+                apply_demo_where(&mut cloned, &where_part[..cut_pos]);
+            }
+
+            if lower.contains("count(") && !lower.contains("group by") {
+                let total = cloned.rows.len();
                 return Ok(QueryResult {
+                    result_id: crate::db::next_result_id(),
                     sql: sql.to_string(),
                     database: database.to_string(),
                     columns: vec!["COUNT(*)".to_string()],
@@ -1379,52 +1734,19 @@ fn execute_demo_query_inner(
                         "1 row in set at {} (Sandbox)",
                         chrono::Local::now().format("%H:%M:%S")
                     ),
-
                     truncated: false,
                 });
             }
-        }
-    }
 
-    // Match known table
-    for &tname in &known_tables {
-        if lower.contains(tname)
-            && let Some(res) = guard.get(tname)
-        {
-            let mut cloned = res.clone();
-            cloned.sql = sql.to_string();
-
-            // Simple WHERE filter in sandbox demo for basic interactivity
-            if lower.contains("where")
-                && let Some(where_part) = lower.split("where").nth(1)
-            {
-                let where_clean = where_part.split("order by").next().unwrap_or(where_part);
-                let where_clean = where_clean.split("limit").next().unwrap_or(where_clean);
-
-                if (where_clean.contains("id =") || where_clean.contains("id="))
-                    && let Some(id_str) = where_clean.split('=').nth(1)
-                    && let Ok(id_val) = id_str
-                        .trim()
-                        .trim_matches(|c| c == ';' || c == ' ')
-                        .parse::<i64>()
-                {
-                    cloned.rows.retain(|r| {
-                        if let Some(CellValue::Integer(i)) = r.first() {
-                            *i == id_val
-                        } else {
-                            true
-                        }
-                    });
+            if let Some((_, limit_part)) = lower.split_once(" limit ") {
+                let (offset, count) = parse_demo_limit_offset(limit_part);
+                if offset > 0 {
+                    let start = offset.min(cloned.rows.len());
+                    cloned.rows = cloned.rows.split_off(start);
                 }
-            }
-
-            // Simple LIMIT in sandbox demo
-            if lower.contains("limit")
-                && let Some(limit_part) = lower.split("limit").nth(1)
-                && let Some(num_str) = limit_part.split_whitespace().next()
-                && let Ok(limit_n) = num_str.trim_matches(';').parse::<usize>()
-            {
-                cloned.rows.truncate(limit_n);
+                if let Some(limit_n) = count {
+                    cloned.rows.truncate(limit_n);
+                }
             }
 
             cloned.status_message = format!(
@@ -1436,62 +1758,17 @@ fn execute_demo_query_inner(
         }
     }
 
-    // Check for DDL / modification statements
-    if lower.starts_with("insert into")
-        || lower.starts_with("update ")
-        || lower.starts_with("delete from")
-    {
-        return Ok(QueryResult {
-            sql: sql.to_string(),
-            database: database.to_string(),
-            columns: vec![],
-            rows: vec![],
-            affected_rows: 1,
-            last_insert_id: Some(101),
-            duration_ms: 1,
-            editable_table: None,
-            primary_key_column: None,
-            status_message: format!(
-                "1 row affected at {} (Sandbox)",
-                chrono::Local::now().format("%H:%M:%S")
-            ),
-
-            truncated: false,
-        });
-    }
-
-    if lower.starts_with("create table")
-        || lower.starts_with("alter table")
-        || lower.starts_with("drop table")
-    {
-        return Ok(QueryResult {
-            sql: sql.to_string(),
-            database: database.to_string(),
-            columns: vec![],
-            rows: vec![],
-            affected_rows: 0,
-            last_insert_id: None,
-            duration_ms: 2,
-            editable_table: None,
-            primary_key_column: None,
-            status_message: format!(
-                "Query OK, 0 rows affected at {} (Sandbox)",
-                chrono::Local::now().format("%H:%M:%S")
-            ),
-            truncated: false,
-        });
-    }
-
     Err(anyhow!(
         "Table '{database}.{}' doesn't exist (or syntax not recognized by Sandbox). Available tables in `{database}`: {}",
-        sql.split_whitespace()
+        stripped
+            .split_whitespace()
             .last()
             .unwrap_or("unknown")
             .trim_matches(';'),
         match database {
             "analytics_dw" => "events_daily, pageviews_summary",
             "information_schema" => "TABLES, COLUMNS",
-            _ => "users, products, orders, order_items, payments",
+            _ => "users, products, orders, order_items, payments, v_high_value_orders",
         }
     ))
 }
@@ -1531,5 +1808,37 @@ mod tests {
                 .iter()
                 .any(|p| p.name == "sp_customer_summary")
         );
+    }
+
+    #[test]
+    fn test_regression_comments_limit_offset_and_unsupported_sql() {
+        let store = DemoStore::default();
+        let with_comment = execute_demo_query(
+            &store,
+            "ecommerce_prod",
+            "-- leading comment\n/* block */\nSELECT * FROM users LIMIT 1, 2",
+            None,
+            None,
+        )
+        .expect("commented SELECT with LIMIT offset, count");
+        assert_eq!(with_comment.rows.len(), 2);
+
+        let err = execute_demo_query(
+            &store,
+            "ecommerce_prod",
+            "FROBNICATE TABLE users",
+            None,
+            None,
+        );
+        assert!(err.is_err());
+
+        let dml = execute_demo_query(
+            &store,
+            "ecommerce_prod",
+            "INSERT INTO users (name) VALUES ('test')",
+            None,
+            None,
+        );
+        assert!(dml.is_ok());
     }
 }

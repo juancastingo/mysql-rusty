@@ -9,9 +9,16 @@ toolbar:
   none: "Ninguna"
   data_diff: "Comparar datos"
   sql_dump: "Volcado SQL"
-  run_selection: " ▶ Ejecutar selección (%{key}) "
-  run: " ▶ Ejecutar (%{key}) "
-  reconnect: " Reconectar "
+  run_selection: "▶ Ejecutar selección (%{key})"
+  run: "▶ Ejecutar (%{key})"
+  reconnect: "Reconectar"
+  stop: "Detener"
+  explain: "Explicar"
+  format: "Formatear"
+  file_menu: "Archivo ▾"
+  prompt_to_sql: "Prompt a SQL"
+  ai_auto: "IA Auto"
+  ai_copilot: "Copiloto IA"
 
 connections_bar:
   home: "Inicio"
@@ -45,6 +52,14 @@ safety_modal:
 
 editor:
   limit_label: "Límite:"
+
+common:
+  save: "Guardar"
+  cancel: "Cancelar"
+  close: "Cerrar"
+  copy: "Copiar"
+  delete: "Eliminar"
+  confirm: "Confirmar"
 
 settings:
   appearance: "Apariencia"

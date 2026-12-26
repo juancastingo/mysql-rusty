@@ -157,6 +157,7 @@ impl MysqlRustyApp {
                 .clicked()
             {
                 self.table_designer_draft = Some(TableDraft::new_empty("new_table"));
+                self.table_designer_db = Some(self.active_database.clone());
             }
             if ui
                 .small_button("Import CSV")
@@ -187,7 +188,14 @@ impl MysqlRustyApp {
                         self.schemas.get(&self.diff_target_db),
                     )
                 {
-                    self.current_diff_report = Some(diff_schemas(src, tgt));
+                    let dialect = self
+                        .active_session
+                        .as_ref()
+                        .map(|s| s.dialect())
+                        .unwrap_or_default();
+                    self.current_diff_report = Some(crate::schema_diff::diff_schemas_with_dialect(
+                        src, tgt, None, dialect,
+                    ));
                 }
             }
         });
@@ -211,7 +219,9 @@ impl MysqlRustyApp {
             .map(|c| c.favorite_tables.clone())
             .unwrap_or_default();
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_schema_scroll")
+            .show(ui, |ui| {
             for db_name in &dbs_list {
                 let is_active_db = self.active_database == *db_name;
                 let db_header_text = if is_active_db {
@@ -223,10 +233,36 @@ impl MysqlRustyApp {
                         .strong()
                         .color(pal.text_primary)
                 };
+                let db_has_match = !filter_lower.is_empty()
+                    && schemas_snapshot.get(db_name).is_some_and(|s| {
+                        s.tables.iter().any(|t| {
+                            t.name.to_lowercase().contains(&filter_lower)
+                                || t.columns
+                                    .iter()
+                                    .any(|c| c.name.to_lowercase().contains(&filter_lower))
+                        }) || s
+                            .views
+                            .iter()
+                            .any(|v| v.name.to_lowercase().contains(&filter_lower))
+                            || s.procedures
+                                .iter()
+                                .any(|p| p.name.to_lowercase().contains(&filter_lower))
+                            || s.functions
+                                .iter()
+                                .any(|f| f.name.to_lowercase().contains(&filter_lower))
+                            || s.triggers.iter().any(|tr| {
+                                tr.name.to_lowercase().contains(&filter_lower)
+                                    || tr.table.to_lowercase().contains(&filter_lower)
+                            })
+                            || s.events
+                                .iter()
+                                .any(|ev| ev.name.to_lowercase().contains(&filter_lower))
+                    });
 
                 let db_resp = egui::CollapsingHeader::new(db_header_text)
                     .id_salt(("sidebar_db_tree", db_name))
                     .default_open(is_active_db)
+                    .open(if db_has_match { Some(true) } else { None })
                     .show(ui, |ui| {
                         if !is_active_db
                             && ui
@@ -250,6 +286,12 @@ impl MysqlRustyApp {
                             });
                             return;
                         };
+
+                        let active_dialect = self
+                            .active_session
+                            .as_ref()
+                            .map(|s| s.dialect())
+                            .unwrap_or(crate::dialect::Dialect::MySql);
 
                         let mut sorted_tables: Vec<&crate::db::TableSchema> =
                             schema.tables.iter().collect();
@@ -299,11 +341,6 @@ impl MysqlRustyApp {
                                         {
                                             toggle_favorite_table = Some(table.name.clone());
                                         }
-                                        let active_dialect = self
-                                            .active_session
-                                            .as_ref()
-                                            .map(|s| s.dialect())
-                                            .unwrap_or(crate::dialect::Dialect::MySql);
                                         if ui
                                             .small_button("SELECT *")
                                             .on_hover_text("Preview first 100 rows")
@@ -325,6 +362,7 @@ impl MysqlRustyApp {
                                         {
                                             self.table_designer_draft =
                                                 Some(TableDraft::from_table(table));
+                                            self.table_designer_db = Some(db_name.clone());
                                         }
                                         ui.menu_button("More ▾", |ui| {
                                             if ui.button("Show DDL").clicked() {
@@ -386,6 +424,7 @@ impl MysqlRustyApp {
                                                 ui.close();
                                             }
                                             if ui.button("Generate Mock Data").clicked() {
+                                                self.mock_data_target_db = Some(db_name.clone());
                                                 self.mock_data_target_table =
                                                     Some(table.name.clone());
                                                 self.show_mock_data_modal = true;
@@ -442,38 +481,34 @@ impl MysqlRustyApp {
                                     }
 
                                     if !table.foreign_keys.is_empty() {
-                                        ui.collapsing(
+                                        egui::CollapsingHeader::new(
                                             RichText::new(format!(
                                                 "[FK] Foreign Keys ({})",
                                                 table.foreign_keys.len()
                                             ))
                                             .small()
                                             .color(pal.accent_text),
-                                            |ui| {
-                                                for fk in &table.foreign_keys {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} -> {}.{}",
-                                                            fk.column_name,
-                                                            fk.referenced_table,
-                                                            fk.referenced_column
-                                                        ))
-                                                        .small()
-                                                        .color(pal.text_secondary),
-                                                    );
-                                                }
-                                            },
-                                        );
+                                        )
+                                        .id_salt(("sidebar_fk", db_name, &table.name))
+                                        .show(ui, |ui| {
+                                            for fk in &table.foreign_keys {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} -> {}.{}",
+                                                        fk.column_name,
+                                                        fk.referenced_table,
+                                                        fk.referenced_column
+                                                    ))
+                                                    .small()
+                                                    .color(pal.text_secondary),
+                                                );
+                                            }
+                                        });
                                     }
                                 });
 
                             tbl_resp.header_response.context_menu(|ui| {
                                 if ui.button("SELECT * LIMIT 100").clicked() {
-                                    let active_dialect = self
-                                        .active_session
-                                        .as_ref()
-                                        .map(|s| s.dialect())
-                                        .unwrap_or(crate::dialect::Dialect::MySql);
                                     pending_sql_action = Some((
                                         format_sidebar_select_sql(
                                             active_dialect,
@@ -485,11 +520,6 @@ impl MysqlRustyApp {
                                     ui.close();
                                 }
                                 if ui.button("Show DDL").clicked() {
-                                    let active_dialect = self
-                                        .active_session
-                                        .as_ref()
-                                        .map(|s| s.dialect())
-                                        .unwrap_or(crate::dialect::Dialect::MySql);
                                     pending_sql_action = Some((
                                         format_sidebar_ddl_sql(
                                             active_dialect,
@@ -503,6 +533,7 @@ impl MysqlRustyApp {
                                 if ui.button("Design Table").clicked() {
                                     self.table_designer_draft =
                                         Some(TableDraft::from_table(table));
+                                    self.table_designer_db = Some(db_name.clone());
                                     ui.close();
                                 }
                                 if ui.button("Table Info").clicked() {
@@ -519,6 +550,7 @@ impl MysqlRustyApp {
                                     ui.close();
                                 }
                                 if ui.button("Generate Mock Data").clicked() {
+                                    self.mock_data_target_db = Some(db_name.clone());
                                     self.mock_data_target_table = Some(table.name.clone());
                                     self.show_mock_data_modal = true;
                                     ui.close();
@@ -534,26 +566,66 @@ impl MysqlRustyApp {
                         }
 
                         if !schema.views.is_empty() {
-                            ui.collapsing(format!("Views ({})", schema.views.len()), |ui| {
-                                for view in &schema.views {
+                            egui::CollapsingHeader::new(format!("Views ({})", schema.views.len()))
+                                .id_salt(("sidebar_views", db_name))
+                                .show(ui, |ui| {
+                                    for view in &schema.views {
+                                        if !filter_lower.is_empty()
+                                            && !view.name.to_lowercase().contains(&filter_lower)
+                                        {
+                                            continue;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label(&view.name);
+                                            if ui.small_button("SELECT").clicked() {
+                                                pending_sql_action = Some((
+                                                    format_sidebar_select_sql(
+                                                        active_dialect,
+                                                        db_name,
+                                                        &view.name,
+                                                    ),
+                                                    true,
+                                                ));
+                                            }
+                                            if ui.small_button("DDL").clicked() {
+                                                pending_ddl_fetch = Some((
+                                                    db_name.clone(),
+                                                    "VIEW".to_string(),
+                                                    view.name.clone(),
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+
+                        if !schema.procedures.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "Stored Procedures ({})",
+                                schema.procedures.len()
+                            ))
+                            .id_salt(("sidebar_procedures", db_name))
+                            .show(ui, |ui| {
+                                for proc_info in &schema.procedures {
                                     if !filter_lower.is_empty()
-                                        && !view.name.to_lowercase().contains(&filter_lower)
+                                        && !proc_info
+                                            .name
+                                            .to_lowercase()
+                                            .contains(&filter_lower)
                                     {
                                         continue;
                                     }
                                     ui.horizontal(|ui| {
-                                        ui.label(&view.name);
-                                        if ui.small_button("SELECT").clicked() {
-                                            pending_sql_action = Some((
-                                                format!("SELECT * FROM `{}` LIMIT 100;", view.name),
-                                                true,
-                                            ));
+                                        ui.label(&proc_info.name);
+                                        if ui.small_button("Call").clicked() {
+                                            pending_routine_call =
+                                                Some((db_name.clone(), proc_info.name.clone()));
                                         }
                                         if ui.small_button("DDL").clicked() {
                                             pending_ddl_fetch = Some((
                                                 db_name.clone(),
-                                                "VIEW".to_string(),
-                                                view.name.clone(),
+                                                "PROCEDURE".to_string(),
+                                                proc_info.name.clone(),
                                             ));
                                         }
                                     });
@@ -561,75 +633,50 @@ impl MysqlRustyApp {
                             });
                         }
 
-                        if !schema.procedures.is_empty() {
-                            ui.collapsing(
-                                format!("Stored Procedures ({})", schema.procedures.len()),
-                                |ui| {
-                                    for proc_info in &schema.procedures {
-                                        if !filter_lower.is_empty()
-                                            && !proc_info
-                                                .name
-                                                .to_lowercase()
-                                                .contains(&filter_lower)
-                                        {
-                                            continue;
-                                        }
-                                        ui.horizontal(|ui| {
-                                            ui.label(&proc_info.name);
-                                            if ui.small_button("Call").clicked() {
-                                                pending_routine_call =
-                                                    Some((db_name.clone(), proc_info.name.clone()));
-                                            }
-                                            if ui.small_button("DDL").clicked() {
-                                                pending_ddl_fetch = Some((
-                                                    db_name.clone(),
-                                                    "PROCEDURE".to_string(),
-                                                    proc_info.name.clone(),
-                                                ));
-                                            }
-                                        });
-                                    }
-                                },
-                            );
-                        }
-
                         if !schema.functions.is_empty() {
-                            ui.collapsing(
-                                format!("Functions ({})", schema.functions.len()),
-                                |ui| {
-                                    for func_info in &schema.functions {
-                                        if !filter_lower.is_empty()
-                                            && !func_info
-                                                .name
-                                                .to_lowercase()
-                                                .contains(&filter_lower)
-                                        {
-                                            continue;
-                                        }
-                                        ui.horizontal(|ui| {
-                                            ui.label(&func_info.name);
-                                            if !func_info.data_type.is_empty() {
-                                                ui.label(
-                                                    RichText::new(&func_info.data_type)
-                                                        .small()
-                                                        .weak(),
-                                                );
-                                            }
-                                            if ui.small_button("DDL").clicked() {
-                                                pending_ddl_fetch = Some((
-                                                    db_name.clone(),
-                                                    "FUNCTION".to_string(),
-                                                    func_info.name.clone(),
-                                                ));
-                                            }
-                                        });
+                            egui::CollapsingHeader::new(format!(
+                                "Functions ({})",
+                                schema.functions.len()
+                            ))
+                            .id_salt(("sidebar_functions", db_name))
+                            .show(ui, |ui| {
+                                for func_info in &schema.functions {
+                                    if !filter_lower.is_empty()
+                                        && !func_info
+                                            .name
+                                            .to_lowercase()
+                                            .contains(&filter_lower)
+                                    {
+                                        continue;
                                     }
-                                },
-                            );
+                                    ui.horizontal(|ui| {
+                                        ui.label(&func_info.name);
+                                        if !func_info.data_type.is_empty() {
+                                            ui.label(
+                                                RichText::new(&func_info.data_type)
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                        }
+                                        if ui.small_button("DDL").clicked() {
+                                            pending_ddl_fetch = Some((
+                                                db_name.clone(),
+                                                "FUNCTION".to_string(),
+                                                func_info.name.clone(),
+                                            ));
+                                        }
+                                    });
+                                }
+                            });
                         }
 
                         if !schema.triggers.is_empty() {
-                            ui.collapsing(format!("Triggers ({})", schema.triggers.len()), |ui| {
+                            egui::CollapsingHeader::new(format!(
+                                "Triggers ({})",
+                                schema.triggers.len()
+                            ))
+                            .id_salt(("sidebar_triggers", db_name))
+                            .show(ui, |ui| {
                                 for trig in &schema.triggers {
                                     if !filter_lower.is_empty()
                                         && !trig.name.to_lowercase().contains(&filter_lower)
@@ -660,37 +707,39 @@ impl MysqlRustyApp {
                         }
 
                         if !schema.events.is_empty() {
-                            ui.collapsing(format!("Events ({})", schema.events.len()), |ui| {
-                                for ev in &schema.events {
-                                    if !filter_lower.is_empty()
-                                        && !ev.name.to_lowercase().contains(&filter_lower)
-                                    {
-                                        continue;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        ui.label(&ev.name);
-                                        let badge_color =
-                                            if ev.status.eq_ignore_ascii_case("ENABLED") {
-                                                pal.success
-                                            } else {
-                                                pal.muted_text
-                                            };
-                                        ui.colored_label(badge_color, &ev.status);
-                                        if ui.small_button("DDL").clicked() {
-                                            pending_ddl_fetch = Some((
-                                                db_name.clone(),
-                                                "EVENT".to_string(),
-                                                ev.name.clone(),
-                                            ));
+                            egui::CollapsingHeader::new(format!("Events ({})", schema.events.len()))
+                                .id_salt(("sidebar_events", db_name))
+                                .show(ui, |ui| {
+                                    for ev in &schema.events {
+                                        if !filter_lower.is_empty()
+                                            && !ev.name.to_lowercase().contains(&filter_lower)
+                                        {
+                                            continue;
                                         }
-                                    });
-                                }
-                            });
+                                        ui.horizontal(|ui| {
+                                            ui.label(&ev.name);
+                                            let badge_color =
+                                                if ev.status.eq_ignore_ascii_case("ENABLED") {
+                                                    pal.success
+                                                } else {
+                                                    pal.muted_text
+                                                };
+                                            ui.colored_label(badge_color, &ev.status);
+                                            if ui.small_button("DDL").clicked() {
+                                                pending_ddl_fetch = Some((
+                                                    db_name.clone(),
+                                                    "EVENT".to_string(),
+                                                    ev.name.clone(),
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
                         }
                     });
 
-                if db_resp.header_response.clicked() && !is_active_db {
-                    activate_db = Some(db_name.clone());
+                if db_resp.header_response.clicked() && !schemas_snapshot.contains_key(db_name) {
+                    load_db_schema = Some(db_name.clone());
                 }
                 let mut open_backup_for: Option<String> = None;
                 let mut open_restore_for: Option<String> = None;
@@ -754,11 +803,15 @@ impl MysqlRustyApp {
             self.reload_active_schema();
         } else if let Some(db) = load_db_schema
             && let Some(session) = self.active_session.clone()
+            && let Some(ws_id) = self.active_workspace_id()
         {
             let tx = self.tx.clone();
             self.rt.spawn(async move {
                 if let Ok(schema) = session.introspect_database(&db).await {
-                    let _ = tx.send(AsyncEvent::SchemaLoaded(schema));
+                    let _ = tx.send(AsyncEvent::SchemaLoaded {
+                        workspace_id: ws_id,
+                        schema,
+                    });
                 }
             });
         }
@@ -779,7 +832,7 @@ impl MysqlRustyApp {
             } else {
                 prof.favorite_tables.push(tbl_name);
             }
-            let _ = self.config.save();
+            let _ = self.config.save_preferences();
         }
 
         if let Some((sql_snippet, run_immediately)) = pending_sql_action {
@@ -792,6 +845,7 @@ impl MysqlRustyApp {
                     }
                     tab.sql.push_str(&sql_snippet);
                 }
+                tab.mark_sql_mutated();
             }
             if run_immediately {
                 self.execute_current_tab_query(None);
@@ -800,6 +854,7 @@ impl MysqlRustyApp {
 
         if let Some((db, obj_type, name)) = pending_ddl_fetch
             && let Some(session) = self.active_session.clone()
+            && let Some(ws_id) = self.active_workspace_id()
         {
             let tx = self.tx.clone();
             let title = format!("{obj_type}: {name}");
@@ -808,12 +863,17 @@ impl MysqlRustyApp {
                     .fetch_object_ddl(&db, &obj_type, &name)
                     .await
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(AsyncEvent::ObjectDdlLoaded { title, ddl });
+                let _ = tx.send(AsyncEvent::ObjectDdlLoaded {
+                    workspace_id: ws_id,
+                    title,
+                    ddl,
+                });
             });
         }
 
         if let Some((db, routine_name)) = pending_routine_call
             && let Some(session) = self.active_session.clone()
+            && let Some(ws_id) = self.active_workspace_id()
         {
             let tx = self.tx.clone();
             self.rt.spawn(async move {
@@ -822,6 +882,7 @@ impl MysqlRustyApp {
                     .await
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(AsyncEvent::RoutineCallModalReady {
+                    workspace_id: ws_id,
                     db,
                     routine_name,
                     params,
@@ -868,88 +929,76 @@ impl MysqlRustyApp {
             ui.add_space(4.0);
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for prof in profiles {
-                let is_active = Some(&prof.id) == self.active_profile_id.as_ref();
-                egui::Frame::new()
-                    .fill(pal.card_bg)
-                    .stroke(if is_active {
-                        Stroke::new(1.0, pal.success)
-                    } else {
-                        Stroke::new(1.0, pal.card_border)
-                    })
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(&prof.name)
-                                    .strong()
-                                    .size(13.0)
-                                    .color(pal.text_primary),
-                            );
-                            let (er, eg, eb) = prof.environment.color_rgb();
-                            let (env_fg, env_bg) = pal.env_badge_colors(er, eg, eb);
-                            pal.badge(ui, prof.environment.label(), env_fg, env_bg);
-                            if prof.read_only {
-                                pal.badge(ui, "RO", pal.warning, pal.warning_bg);
-                            }
-                            if is_active {
-                                pal.badge(ui, "ONLINE", pal.success, pal.success_bg);
-                            }
-                        });
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(format!("{}@{}:{}", prof.user, prof.host, prof.port))
-                                .small()
-                                .color(pal.muted_text),
-                        );
-                        if prof.ssh.enabled {
-                            ui.label(
-                                RichText::new(format!("SSH: {}", prof.ssh.ssh_host))
-                                    .size(10.5)
-                                    .color(pal.accent_text),
-                            );
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let conn_label = if is_active { "Reconnect" } else { "Connect" };
-                            let btn = if is_active {
-                                egui::Button::new(
-                                    RichText::new(conn_label)
-                                        .size(11.5)
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_connections_scroll")
+            .show(ui, |ui| {
+                for prof in profiles {
+                    let is_active = Some(&prof.id) == self.active_profile_id.as_ref();
+                    egui::Frame::new()
+                        .fill(pal.card_bg)
+                        .stroke(if is_active {
+                            Stroke::new(1.0, pal.success)
+                        } else {
+                            Stroke::new(1.0, pal.card_border)
+                        })
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&prof.name)
                                         .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(5, 150, 105))
-                                .corner_radius(egui::CornerRadius::same(4))
-                            } else {
-                                egui::Button::new(
-                                    RichText::new(conn_label)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(2, 132, 199))
-                                .corner_radius(egui::CornerRadius::same(4))
-                            };
-                            if ui.add(btn).clicked() {
-                                to_connect = Some(prof.clone());
+                                        .size(13.0)
+                                        .color(pal.text_primary),
+                                );
+                                let (er, eg, eb) = prof.environment.color_rgb();
+                                let (env_fg, env_bg) = pal.env_badge_colors(er, eg, eb);
+                                pal.badge(ui, prof.environment.label(), env_fg, env_bg);
+                                if prof.read_only {
+                                    pal.badge(ui, "RO", pal.warning, pal.warning_bg);
+                                }
+                                if is_active {
+                                    pal.badge(ui, "ONLINE", pal.success, pal.success_bg);
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!("{}@{}:{}", prof.user, prof.host, prof.port))
+                                    .small()
+                                    .color(pal.muted_text),
+                            );
+                            if prof.ssh.enabled {
+                                ui.label(
+                                    RichText::new(format!("SSH: {}", prof.ssh.ssh_host))
+                                        .size(10.5)
+                                        .color(pal.accent_text),
+                                );
                             }
-                            if ui.small_button("Edit").clicked() {
-                                to_edit = Some(prof.clone());
-                            }
-                            if ui
-                                .small_button(RichText::new("Delete").color(pal.danger))
-                                .clicked()
-                            {
-                                to_delete = Some(prof.id.clone());
-                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let conn_label = if is_active { "Reconnect" } else { "Connect" };
+                                let btn = if is_active {
+                                    pal.success_button(conn_label)
+                                } else {
+                                    pal.primary_button(conn_label)
+                                };
+                                if ui.add(btn).clicked() {
+                                    to_connect = Some(prof.clone());
+                                }
+                                if ui.small_button("Edit").clicked() {
+                                    to_edit = Some(prof.clone());
+                                }
+                                if ui
+                                    .small_button(RichText::new("Delete").color(pal.danger))
+                                    .clicked()
+                                {
+                                    to_delete = Some(prof.id.clone());
+                                }
+                            });
                         });
-                    });
-                ui.add_space(4.0);
-            }
-        });
+                    ui.add_space(4.0);
+                }
+            });
 
         if let Some(p) = to_connect {
             self.connect_to_profile(p);
@@ -1062,135 +1111,140 @@ impl MysqlRustyApp {
         ui.label(RichText::new(count_text).small().color(pal.muted_text));
         ui.add_space(2.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for snip in &self.config.snippets {
-                if !filter.is_empty()
-                    && !snip.title.to_lowercase().contains(&filter)
-                    && !snip.sql.to_lowercase().contains(&filter)
-                    && !snip.description.to_lowercase().contains(&filter)
-                    && !snip
-                        .database
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&filter)
-                {
-                    continue;
-                }
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_snippets_scroll")
+            .show(ui, |ui| {
+                for snip in &self.config.snippets {
+                    if !filter.is_empty()
+                        && !snip.title.to_lowercase().contains(&filter)
+                        && !snip.sql.to_lowercase().contains(&filter)
+                        && !snip.description.to_lowercase().contains(&filter)
+                        && !snip
+                            .database
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .contains(&filter)
+                    {
+                        continue;
+                    }
 
-                pal.compact_card_frame().show(ui, |ui| {
-                    let is_renaming = self.renaming_snippet_id.as_deref() == Some(&snip.id);
-                    ui.horizontal_wrapped(|ui| {
-                        if is_renaming {
-                            let edit_res = ui.add(
-                                egui::TextEdit::singleline(&mut self.rename_snippet_buffer)
-                                    .desired_width(120.0),
+                    pal.compact_card_frame().show(ui, |ui| {
+                        let is_renaming = self.renaming_snippet_id.as_deref() == Some(&snip.id);
+                        ui.horizontal_wrapped(|ui| {
+                            if is_renaming {
+                                let rename_id = ui.make_persistent_id(("rename_snip", &snip.id));
+                                let had_focus_before = ui.memory(|m| m.has_focus(rename_id));
+                                let edit_res = ui.add(
+                                    egui::TextEdit::singleline(&mut self.rename_snippet_buffer)
+                                        .id(rename_id)
+                                        .desired_width(120.0),
+                                );
+                                if !had_focus_before && !edit_res.lost_focus() {
+                                    edit_res.request_focus();
+                                }
+                                let cancel_clicked = ui.small_button("Cancel").clicked();
+                                let ok_clicked = ui.small_button("OK").clicked();
+                                let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                                let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                                if cancel_clicked || esc_pressed {
+                                    self.renaming_snippet_id = None;
+                                } else if ok_clicked || enter_pressed || edit_res.lost_focus() {
+                                    rename_snippet =
+                                        Some((snip.id.clone(), self.rename_snippet_buffer.clone()));
+                                }
+                            } else {
+                                let label_res = ui.label(
+                                    RichText::new(&snip.title)
+                                        .strong()
+                                        .size(13.0)
+                                        .color(pal.text_primary),
+                                );
+                                if label_res.double_clicked() {
+                                    self.renaming_snippet_id = Some(snip.id.clone());
+                                    self.rename_snippet_buffer = snip.title.clone();
+                                }
+                                if let Some(db) = &snip.database {
+                                    ui.colored_label(pal.accent_text, format!("[{db}]"));
+                                }
+                            }
+                        });
+
+                        if !snip.description.is_empty() {
+                            ui.label(
+                                RichText::new(&snip.description)
+                                    .small()
+                                    .color(pal.muted_text),
                             );
-                            if edit_res.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                                rename_snippet =
-                                    Some((snip.id.clone(), self.rename_snippet_buffer.clone()));
-                            }
-                            if ui.small_button("OK").clicked() {
-                                rename_snippet =
-                                    Some((snip.id.clone(), self.rename_snippet_buffer.clone()));
-                            }
-                            if ui.small_button("Cancel").clicked()
-                                || ui.input(|i| i.key_pressed(Key::Escape))
+                        }
+
+                        let preview_lines: Vec<&str> = snip.sql.lines().take(3).collect();
+                        let preview = preview_lines.join("\n");
+                        ui.label(
+                            RichText::new(preview)
+                                .monospace()
+                                .small()
+                                .color(pal.text_secondary),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("Open Tab")
+                                .on_hover_text("Open this query in a new editor tab")
+                                .clicked()
                             {
-                                self.renaming_snippet_id = None;
+                                new_tab_entry = Some((snip.title.clone(), snip.sql.clone()));
                             }
-                        } else {
-                            let label_res = ui.label(
-                                RichText::new(&snip.title)
-                                    .strong()
-                                    .size(13.0)
-                                    .color(pal.text_primary),
-                            );
-                            if label_res.double_clicked() {
+                            if ui
+                                .small_button("Run")
+                                .on_hover_text("Load and execute immediately")
+                                .clicked()
+                            {
+                                run_sql_now = Some(snip.sql.clone());
+                            }
+                            if ui
+                                .small_button("Paste")
+                                .on_hover_text("Paste into active tab")
+                                .clicked()
+                            {
+                                load_sql = Some(snip.sql.clone());
+                            }
+                            if ui
+                                .small_button("Copy")
+                                .on_hover_text("Copy SQL to clipboard")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(snip.sql.clone());
+                                self.status_banner = "Copied SQL to clipboard.".to_string();
+                            }
+                            if ui
+                                .small_button("Export")
+                                .on_hover_text("Save query as .sql file on disk")
+                                .clicked()
+                            {
+                                export_snippet_sql = Some((snip.title.clone(), snip.sql.clone()));
+                            }
+                            if ui
+                                .small_button("Rename")
+                                .on_hover_text("Rename query (or double-click title)")
+                                .clicked()
+                            {
                                 self.renaming_snippet_id = Some(snip.id.clone());
                                 self.rename_snippet_buffer = snip.title.clone();
                             }
-                            if let Some(db) = &snip.database {
-                                ui.colored_label(pal.accent_text, format!("[{db}]"));
+                            if ui
+                                .small_button(RichText::new("Delete").color(pal.danger))
+                                .on_hover_text("Delete saved query")
+                                .clicked()
+                            {
+                                delete_snippet_id = Some(snip.id.clone());
                             }
-                        }
+                        });
                     });
-
-                    if !snip.description.is_empty() {
-                        ui.label(
-                            RichText::new(&snip.description)
-                                .small()
-                                .color(pal.muted_text),
-                        );
-                    }
-
-                    let preview_lines: Vec<&str> = snip.sql.lines().take(3).collect();
-                    let preview = preview_lines.join("\n");
-                    ui.label(
-                        RichText::new(preview)
-                            .monospace()
-                            .small()
-                            .color(pal.text_secondary),
-                    );
-
                     ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .small_button("Open Tab")
-                            .on_hover_text("Open this query in a new editor tab")
-                            .clicked()
-                        {
-                            new_tab_entry = Some((snip.title.clone(), snip.sql.clone()));
-                        }
-                        if ui
-                            .small_button("Run")
-                            .on_hover_text("Load and execute immediately")
-                            .clicked()
-                        {
-                            run_sql_now = Some(snip.sql.clone());
-                        }
-                        if ui
-                            .small_button("Paste")
-                            .on_hover_text("Paste into active tab")
-                            .clicked()
-                        {
-                            load_sql = Some(snip.sql.clone());
-                        }
-                        if ui
-                            .small_button("Copy")
-                            .on_hover_text("Copy SQL to clipboard")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(snip.sql.clone());
-                            self.status_banner = "Copied SQL to clipboard.".to_string();
-                        }
-                        if ui
-                            .small_button("Export")
-                            .on_hover_text("Save query as .sql file on disk")
-                            .clicked()
-                        {
-                            export_snippet_sql = Some((snip.title.clone(), snip.sql.clone()));
-                        }
-                        if ui
-                            .small_button("Rename")
-                            .on_hover_text("Rename query (or double-click title)")
-                            .clicked()
-                        {
-                            self.renaming_snippet_id = Some(snip.id.clone());
-                            self.rename_snippet_buffer = snip.title.clone();
-                        }
-                        if ui
-                            .small_button(RichText::new("Delete").color(pal.danger))
-                            .on_hover_text("Delete saved query")
-                            .clicked()
-                        {
-                            delete_snippet_id = Some(snip.id.clone());
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-            }
-        });
+                }
+            });
 
         if let Some((id, new_title)) = rename_snippet {
             self.rename_saved_query(&id, &new_title);
@@ -1348,118 +1402,120 @@ impl MysqlRustyApp {
                 ui.label(RichText::new("No matching queries in history.").color(pal.muted_text));
             });
         } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for entry in &self.history_records {
-                    let short_ts = entry
-                        .ts
-                        .split('T')
-                        .nth(1)
-                        .and_then(|t| t.get(..8))
-                        .unwrap_or(&entry.ts);
-                    let first_line = entry
-                        .sql
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(90)
-                        .collect::<String>();
-                    let hover_text = if let Some(err) = &entry.error {
-                        format!("{}\n\nError: {err}", entry.sql)
-                    } else {
-                        entry.sql.clone()
-                    };
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar_history_scroll")
+                .show(ui, |ui| {
+                    for entry in &self.history_records {
+                        let short_ts = entry
+                            .ts
+                            .split('T')
+                            .nth(1)
+                            .and_then(|t| t.get(..8))
+                            .unwrap_or(&entry.ts);
+                        let first_line = entry
+                            .sql
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(90)
+                            .collect::<String>();
+                        let hover_text = if let Some(err) = &entry.error {
+                            format!("{}\n\nError: {err}", entry.sql)
+                        } else {
+                            entry.sql.clone()
+                        };
 
-                    let frame_resp = pal
-                        .compact_card_frame()
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if entry.success {
-                                    ui.colored_label(pal.success, "✓");
-                                } else {
-                                    ui.colored_label(pal.danger, "✗");
-                                }
-                                ui.label(RichText::new(short_ts).small().color(pal.muted_text));
-                                if !entry.database.is_empty() {
-                                    ui.colored_label(
-                                        pal.accent_text,
-                                        format!("[{}]", entry.database),
-                                    );
-                                }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} rows • {} ms",
-                                        entry.row_count, entry.duration_ms
-                                    ))
-                                    .small()
-                                    .color(pal.muted_text),
-                                );
-                            });
-                            let sql_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&first_line)
-                                        .monospace()
-                                        .small()
-                                        .color(pal.text_primary),
-                                )
-                                .sense(egui::Sense::click()),
-                            );
-                            if sql_resp.clicked() {
-                                new_tab_sql = Some(entry.sql.clone());
-                            }
-                            sql_resp.on_hover_text(&hover_text);
-
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                if ui.small_button("Run again").clicked() {
-                                    run_sql = Some(entry.sql.clone());
-                                }
-                                if ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(entry.sql.clone());
-                                    self.status_banner = "Copied SQL to clipboard.".to_string();
-                                }
-                                if ui
-                                    .small_button("Save")
-                                    .on_hover_text("Save query into Library")
-                                    .clicked()
-                                {
-                                    let title = first_line.chars().take(40).collect::<String>();
-                                    let clean_title = if title.is_empty() {
-                                        "Historic Query".to_string()
+                        let frame_resp = pal
+                            .compact_card_frame()
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if entry.success {
+                                        ui.colored_label(pal.success, "✓");
                                     } else {
-                                        title
-                                    };
-                                    save_snippet_from_history = Some(SavedSnippet {
-                                        id: uuid::Uuid::new_v4().to_string(),
-                                        title: clean_title,
-                                        sql: entry.sql.clone(),
-                                        database: if entry.database.is_empty() {
-                                            None
-                                        } else {
-                                            Some(entry.database.clone())
-                                        },
-                                        description: format!("Executed at {}", entry.ts),
-                                        created_at: entry.ts.clone(),
-                                    });
+                                        ui.colored_label(pal.danger, "✗");
+                                    }
+                                    ui.label(RichText::new(short_ts).small().color(pal.muted_text));
+                                    if !entry.database.is_empty() {
+                                        ui.colored_label(
+                                            pal.accent_text,
+                                            format!("[{}]", entry.database),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} rows • {} ms",
+                                            entry.row_count, entry.duration_ms
+                                        ))
+                                        .small()
+                                        .color(pal.muted_text),
+                                    );
+                                });
+                                let sql_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&first_line)
+                                            .monospace()
+                                            .small()
+                                            .color(pal.text_primary),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                );
+                                if sql_resp.clicked() {
+                                    new_tab_sql = Some(entry.sql.clone());
                                 }
-                            });
-                        })
-                        .response;
-                    frame_resp.on_hover_text(&hover_text);
-                    ui.add_space(4.0);
-                }
+                                sql_resp.on_hover_text(&hover_text);
 
-                if self.history_has_more
-                    && ui
-                        .centered_and_justified(|ui| ui.button("Load more (100)"))
-                        .inner
-                        .clicked()
-                {
-                    self.history_limit += 100;
-                    self.refresh_history();
-                }
-            });
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Run again").clicked() {
+                                        run_sql = Some(entry.sql.clone());
+                                    }
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(entry.sql.clone());
+                                        self.status_banner = "Copied SQL to clipboard.".to_string();
+                                    }
+                                    if ui
+                                        .small_button("Save")
+                                        .on_hover_text("Save query into Library")
+                                        .clicked()
+                                    {
+                                        let title = first_line.chars().take(40).collect::<String>();
+                                        let clean_title = if title.is_empty() {
+                                            "Historic Query".to_string()
+                                        } else {
+                                            title
+                                        };
+                                        save_snippet_from_history = Some(SavedSnippet {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            title: clean_title,
+                                            sql: entry.sql.clone(),
+                                            database: if entry.database.is_empty() {
+                                                None
+                                            } else {
+                                                Some(entry.database.clone())
+                                            },
+                                            description: format!("Executed at {}", entry.ts),
+                                            created_at: entry.ts.clone(),
+                                        });
+                                    }
+                                });
+                            })
+                            .response;
+                        frame_resp.on_hover_text(&hover_text);
+                        ui.add_space(4.0);
+                    }
+
+                    if self.history_has_more
+                        && ui
+                            .centered_and_justified(|ui| ui.button("Load more (100)"))
+                            .inner
+                            .clicked()
+                    {
+                        self.history_limit += 100;
+                        self.refresh_history();
+                    }
+                });
         }
 
         if let Some(snip) = save_snippet_from_history {
@@ -1482,8 +1538,8 @@ impl MysqlRustyApp {
         }
 
         if let Some(sql) = new_tab_sql {
-            let n = self.tabs.len() + 1;
-            self.tabs.push(QueryTab::new(format!("Query {n}"), sql));
+            let title = self.next_query_tab_title_prefix("Query");
+            self.tabs.push(QueryTab::new(title, sql));
             self.active_tab_idx = self.tabs.len() - 1;
         }
     }

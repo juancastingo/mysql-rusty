@@ -6,10 +6,13 @@ impl MysqlRustyApp {
         let Some(wizard) = &mut self.csv_wizard else {
             return;
         };
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut close_modal = false;
         let mut trigger_import = false;
 
         egui::Window::new("CSV Import Wizard")
+            .id(egui::Id::unique("csv_import_wizard_window"))
+            .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .default_size([650.0, 520.0])
@@ -74,7 +77,7 @@ impl MysqlRustyApp {
                             ui.horizontal(|ui| {
                                 ui.set_min_width(180.0);
                                 ui.label(RichText::new(format!("CSV `{csv_col}`")).monospace());
-                                ui.label("➜");
+                                ui.label("->");
                                 ui.add(
                                     egui::TextEdit::singleline(db_col)
                                         .desired_width(160.0)
@@ -151,7 +154,7 @@ impl MysqlRustyApp {
         if trigger_import {
             self.execute_csv_import();
         }
-        if close_modal {
+        if close_modal || !open {
             self.csv_wizard = None;
         }
     }

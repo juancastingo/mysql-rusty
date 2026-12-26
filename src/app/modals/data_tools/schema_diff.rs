@@ -5,12 +5,16 @@ impl MysqlRustyApp {
         if !self.show_schema_diff_modal {
             return;
         }
+        let pal = self.effective_palette(ctx);
         let mut open = self.show_schema_diff_modal;
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut open_in_tab_sql = None;
         let mut sync_sql_to_confirm: Option<String> = None;
         let servers = self.diff_server_options();
+        let tgt_dialect = self.diff_server_dialect(self.diff_target_ws_id);
 
         egui::Window::new("Schema Diff & DDL Synchronization")
+            .id(egui::Id::unique("schema_diff_modal_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -22,7 +26,7 @@ impl MysqlRustyApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Source:").strong());
                     if servers.len() > 1 {
-                        let src_srv_label = self.diff_server_label(self.diff_source_ws_idx);
+                        let src_srv_label = self.diff_server_label(self.diff_source_ws_id);
                         egui::ComboBox::from_id_salt("diff_src_srv_cb")
                             .selected_text(src_srv_label)
                             .width(120.0)
@@ -30,7 +34,7 @@ impl MysqlRustyApp {
                                 for (idx, title) in &servers {
                                     if ui
                                         .selectable_value(
-                                            &mut self.diff_source_ws_idx,
+                                            &mut self.diff_source_ws_id,
                                             *idx,
                                             title,
                                         )
@@ -41,7 +45,7 @@ impl MysqlRustyApp {
                                 }
                             });
                     }
-                    let src_dbs = self.diff_server_databases(self.diff_source_ws_idx);
+                    let src_dbs = self.diff_server_databases(self.diff_source_ws_id);
                     egui::ComboBox::from_id_salt("diff_src_cb")
                         .selected_text(if self.diff_source_db.is_empty() {
                             "Select Source..."
@@ -56,7 +60,7 @@ impl MysqlRustyApp {
 
                     ui.label(RichText::new("Target:").strong());
                     if servers.len() > 1 {
-                        let tgt_srv_label = self.diff_server_label(self.diff_target_ws_idx);
+                        let tgt_srv_label = self.diff_server_label(self.diff_target_ws_id);
                         egui::ComboBox::from_id_salt("diff_tgt_srv_cb")
                             .selected_text(tgt_srv_label)
                             .width(120.0)
@@ -64,7 +68,7 @@ impl MysqlRustyApp {
                                 for (idx, title) in &servers {
                                     if ui
                                         .selectable_value(
-                                            &mut self.diff_target_ws_idx,
+                                            &mut self.diff_target_ws_id,
                                             *idx,
                                             title,
                                         )
@@ -75,7 +79,7 @@ impl MysqlRustyApp {
                                 }
                             });
                     }
-                    let tgt_dbs = self.diff_server_databases(self.diff_target_ws_idx);
+                    let tgt_dbs = self.diff_server_databases(self.diff_target_ws_id);
                     egui::ComboBox::from_id_salt("diff_tgt_cb")
                         .selected_text(if self.diff_target_db.is_empty() {
                             "Select Target..."
@@ -94,36 +98,37 @@ impl MysqlRustyApp {
                         .clicked()
                     {
                         let src_opt = self
-                            .diff_server_schema(self.diff_source_ws_idx, &self.diff_source_db)
+                            .diff_server_schema(self.diff_source_ws_id, &self.diff_source_db)
                             .cloned();
                         let tgt_opt = self
-                            .diff_server_schema(self.diff_target_ws_idx, &self.diff_target_db)
+                            .diff_server_schema(self.diff_target_ws_id, &self.diff_target_db)
                             .cloned();
                         if let (Some(src), Some(tgt)) = (src_opt, tgt_opt) {
                             let included = self.diff_included_table_set(&src, &tgt);
                             self.current_diff_report = Some(
-                                crate::schema_diff::diff_schemas_filtered(
+                                crate::schema_diff::diff_schemas_with_dialect(
                                     &src,
                                     &tgt,
                                     Some(&included),
+                                    tgt_dialect,
                                 ),
                             );
                         } else {
                             if self
-                                .diff_server_schema(self.diff_source_ws_idx, &self.diff_source_db)
+                                .diff_server_schema(self.diff_source_ws_id, &self.diff_source_db)
                                 .is_none()
                                 && !self.diff_source_db.is_empty()
                             {
                                 load_missing
-                                    .push((self.diff_source_ws_idx, self.diff_source_db.clone()));
+                                    .push((self.diff_source_ws_id, self.diff_source_db.clone()));
                             }
                             if self
-                                .diff_server_schema(self.diff_target_ws_idx, &self.diff_target_db)
+                                .diff_server_schema(self.diff_target_ws_id, &self.diff_target_db)
                                 .is_none()
                                 && !self.diff_target_db.is_empty()
                             {
                                 load_missing
-                                    .push((self.diff_target_ws_idx, self.diff_target_db.clone()));
+                                    .push((self.diff_target_ws_id, self.diff_target_db.clone()));
                             }
                         }
                     }
@@ -138,9 +143,9 @@ impl MysqlRustyApp {
 
                 // Optional table filter checkboxes (all tables included by default)
                 if let (Some(src), Some(tgt)) = (
-                    self.diff_server_schema(self.diff_source_ws_idx, &self.diff_source_db)
+                    self.diff_server_schema(self.diff_source_ws_id, &self.diff_source_db)
                         .cloned(),
-                    self.diff_server_schema(self.diff_target_ws_idx, &self.diff_target_db)
+                    self.diff_server_schema(self.diff_target_ws_id, &self.diff_target_db)
                         .cloned(),
                 ) {
                     let mut all_tables: Vec<String> = src
@@ -159,6 +164,7 @@ impl MysqlRustyApp {
                         "Tables to Compare ({selected_count}/{} selected)",
                         all_tables.len()
                     ))
+                    .id_salt("sd_tables_to_compare")
                     .default_open(false)
                     .show(ui, |ui| {
                         let mut changed = false;
@@ -181,6 +187,7 @@ impl MysqlRustyApp {
                         });
                         let filter_lower = self.diff_table_filter.trim().to_ascii_lowercase();
                         egui::ScrollArea::vertical()
+                            .id_salt("sd_tables_filter_scroll")
                             .max_height(110.0)
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -205,10 +212,11 @@ impl MysqlRustyApp {
                         if changed && self.current_diff_report.is_some() {
                             let included = self.diff_included_table_set(&src, &tgt);
                             self.current_diff_report = Some(
-                                crate::schema_diff::diff_schemas_filtered(
+                                crate::schema_diff::diff_schemas_with_dialect(
                                     &src,
                                     &tgt,
                                     Some(&included),
+                                    tgt_dialect,
                                 ),
                             );
                         }
@@ -240,13 +248,13 @@ impl MysqlRustyApp {
                         .show(ui, |ui| {
                             for item in &report.summary {
                                 let color = if item.starts_with('+') {
-                                    Color32::from_rgb(52, 211, 153)
+                                    pal.success
                                 } else if item.starts_with('~') {
-                                    Color32::from_rgb(250, 204, 21)
+                                    pal.warning
                                 } else if item.starts_with('-') {
-                                    Color32::from_rgb(251, 146, 60)
+                                    pal.danger
                                 } else {
-                                    Color32::from_rgb(148, 163, 184)
+                                    pal.muted_text
                                 };
                                 ui.colored_label(color, item);
                             }
@@ -270,26 +278,19 @@ impl MysqlRustyApp {
                         });
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Copy Migration Script").clicked() {
                             ui.ctx().copy_text(report.migration_sql.clone());
                             self.status_banner = "Copied migration DDL to clipboard.".to_string();
                         }
-                        if ui.button("▶ Open in Query Tab").clicked() {
+                        if ui.button("Open in Query Tab").clicked() {
                             open_in_tab_sql = Some(report.migration_sql.clone());
                         }
-                        if ui.button("📄 Versioned Migration").clicked() {
+                        if ui.button("Versioned Migration").clicked() {
                             open_in_tab_sql = Some(report.generate_migration_file_content());
                         }
                         if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("⚡ Apply Sync to Target...")
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(Color32::from_rgb(180, 83, 9)),
-                            )
+                            .add(pal.danger_button("Apply Sync to Target..."))
                             .clicked()
                         {
                             sync_sql_to_confirm = Some(report.migration_sql.clone());
@@ -308,9 +309,9 @@ impl MysqlRustyApp {
             });
 
         if let Some(sql) = sync_sql_to_confirm {
-            let src_ws = self.diff_source_ws_idx;
+            let src_ws = self.diff_source_ws_id;
             let src_db = self.diff_source_db.clone();
-            let tgt_ws = self.diff_target_ws_idx;
+            let tgt_ws = self.diff_target_ws_id;
             let tgt_db = self.diff_target_db.clone();
             self.open_db_sync_confirm(
                 "Confirm Schema Sync",
@@ -324,11 +325,10 @@ impl MysqlRustyApp {
             );
         } else if let Some(sql) = open_in_tab_sql {
             self.show_schema_diff_modal = false;
-            let n = self.tabs.len() + 1;
-            self.tabs
-                .push(QueryTab::new(format!("Migration Sync {n}"), sql));
+            let title = self.next_query_tab_title_prefix("Migration Sync");
+            self.tabs.push(QueryTab::new(title, sql));
             self.active_tab_idx = self.tabs.len() - 1;
-        } else if !open {
+        } else if !open || esc_pressed {
             self.show_schema_diff_modal = false;
         }
     }

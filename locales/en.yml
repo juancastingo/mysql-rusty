@@ -9,9 +9,16 @@ toolbar:
   none: "None"
   data_diff: "Data Diff"
   sql_dump: "SQL Dump"
-  run_selection: " ▶ Run Selection (%{key}) "
-  run: " ▶ Run (%{key}) "
-  reconnect: " Reconnect "
+  run_selection: "▶ Run Selection (%{key})"
+  run: "▶ Run (%{key})"
+  reconnect: "Reconnect"
+  stop: "Stop"
+  explain: "Explain"
+  format: "Format"
+  file_menu: "File ▾"
+  prompt_to_sql: "Prompt to SQL"
+  ai_auto: "AI Auto"
+  ai_copilot: "AI Copilot"
 
 connections_bar:
   home: "Home"
@@ -45,6 +52,14 @@ safety_modal:
 
 editor:
   limit_label: "Limit:"
+
+common:
+  save: "Save"
+  cancel: "Cancel"
+  close: "Close"
+  copy: "Copy"
+  delete: "Delete"
+  confirm: "Confirm"
 
 settings:
   appearance: "Appearance"

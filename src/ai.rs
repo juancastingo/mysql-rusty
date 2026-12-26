@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +560,25 @@ fn copilot_token_cache() -> &'static std::sync::Mutex<Option<(String, String, u6
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+pub fn clear_copilot_token_cache() {
+    if let Ok(mut g) = copilot_token_cache().lock() {
+        *g = None;
+    }
+}
+
+fn resolve_api_key(configured: &str, env_var: &str) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        std::env::var(env_var)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
+    }
+}
+
 pub async fn request_copilot_device_code() -> Result<CopilotDeviceCodeResponse> {
     let client = shared_http_client();
     let resp = client
@@ -600,6 +619,12 @@ pub async fn poll_copilot_device_token(device_code: &str) -> Result<Result<Strin
         .send()
         .await
         .context("Failed to poll token from GitHub")?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("GitHub token poll returned HTTP {status}: {body}"));
+    }
 
     let val: serde_json::Value = resp.json().await?;
     if let Some(token) = val["access_token"].as_str() {
@@ -825,6 +850,7 @@ pub fn compute_heuristic_ghost_completion(
 /// to generate a Copilot-style inline SQL completion suffix.
 pub async fn request_inline_completion(
     config: &AiConfig,
+    dialect: crate::dialect::Dialect,
     sql_prefix: &str,
     sql_suffix: &str,
     schema_ddl: &str,
@@ -833,10 +859,13 @@ pub async fn request_inline_completion(
         return Ok(String::new());
     }
 
-    let system_prompt = "You are a code completion model for MySQL 8.0 / MariaDB SQL. \
+    let dialect_name = dialect.display_name();
+    let system_prompt = format!(
+        "You are a code completion model for {dialect_name} SQL. \
         Output ONLY the exact SQL continuation that should be inserted at <CURSOR>. \
         Never repeat words, keywords, clauses, table names, or column names already written before or after <CURSOR>. \
-        Do NOT output markdown fences, comments, or explanations.";
+        Do NOT output markdown fences, comments, or explanations."
+    );
 
     let user_prompt = if sql_suffix.trim().is_empty() {
         format!(
@@ -847,10 +876,23 @@ pub async fn request_inline_completion(
             "/* Active Database Schema */\n{schema_ddl}\n\n/* Fill in the missing SQL at <CURSOR> without repeating surrounding text: */\n{sql_prefix}<CURSOR>{sql_suffix}\n\n/* Insertion at <CURSOR>: */"
         )
     };
+    let fim_prefix = if schema_ddl.trim().is_empty() {
+        sql_prefix.to_string()
+    } else {
+        format!("/* Active Database Schema */\n{schema_ddl}\n\n{sql_prefix}")
+    };
 
     let started = std::time::Instant::now();
     let prompt_len = user_prompt.len();
-    match call_provider(config, system_prompt, &user_prompt, true).await {
+    match call_provider(
+        config,
+        &system_prompt,
+        &user_prompt,
+        true,
+        Some((&fim_prefix, sql_suffix)),
+    )
+    .await
+    {
         Ok(raw) => {
             tracing::debug!(
                 provider = ?config.provider,
@@ -878,13 +920,17 @@ pub async fn request_inline_completion(
 /// Calls the configured AI provider for the interactive SQL Assistant / Chat panel.
 pub async fn request_chat_assistant(
     config: &AiConfig,
+    dialect: crate::dialect::Dialect,
     user_message: &str,
     current_editor_sql: &str,
     schema_ddl: &str,
 ) -> Result<ChatMessage> {
-    let system_prompt = "You are a senior MySQL/MariaDB database engineer built into MySQL-Rusty. \
-        Always write clean, optimized MySQL 8.0 / MariaDB SQL queries inside ```sql ... ``` fenced blocks, \
-        followed by a concise explanation of indexes, joins, or performance trade-offs in English.";
+    let dialect_name = dialect.display_name();
+    let system_prompt = format!(
+        "You are a senior {dialect_name} database engineer built into MySQL-Rusty. \
+        Always write clean, optimized {dialect_name} SQL queries inside ```sql ... ``` fenced blocks, \
+        followed by a concise explanation of indexes, joins, or performance trade-offs in English."
+    );
 
     let mut full_prompt = String::new();
     if config.include_schema_context && !schema_ddl.trim().is_empty() {
@@ -902,7 +948,7 @@ pub async fn request_chat_assistant(
 
     let started = std::time::Instant::now();
     let prompt_len = full_prompt.len();
-    let reply = match call_provider(config, system_prompt, &full_prompt, false).await {
+    let reply = match call_provider(config, &system_prompt, &full_prompt, false, None).await {
         Ok(r) => {
             tracing::info!(
                 provider = ?config.provider,
@@ -997,6 +1043,7 @@ pub fn parse_nl2sql_response(raw: &str) -> Nl2SqlResult {
 pub async fn generate_sql_from_natural_language(
     prompt: &str,
     schema: &DatabaseSchema,
+    dialect: crate::dialect::Dialect,
     config: &AiConfig,
 ) -> Result<Nl2SqlResult> {
     let trimmed = prompt.trim();
@@ -1016,7 +1063,7 @@ pub async fn generate_sql_from_natural_language(
                 .columns
                 .iter()
                 .take(6)
-                .map(|c| format!("`{}`", c.name))
+                .map(|c| dialect.quote_ident(&c.name))
                 .collect();
             let select_cols = if cols.is_empty() {
                 "*".to_string()
@@ -1025,8 +1072,8 @@ pub async fn generate_sql_from_natural_language(
             };
             let limit = if lower.contains("top 5") { 5 } else { 25 };
             format!(
-                "SELECT\n  {select_cols}\nFROM `{}`\nLIMIT {limit};",
-                tbl.name
+                "SELECT\n  {select_cols}\nFROM {}\nLIMIT {limit};",
+                dialect.quote_ident(&tbl.name)
             )
         } else {
             "SELECT 1;".to_string()
@@ -1044,13 +1091,16 @@ pub async fn generate_sql_from_natural_language(
         });
     }
 
+    let dialect_name = dialect.display_name();
     let schema_ctx = build_nl2sql_schema_context(schema, 6_000);
-    let system_prompt = "You are an expert MySQL/MariaDB SQL generator. \
-        Translate the user's natural language request (English or Spanish) into a single accurate MySQL 8.0 / MariaDB query \
+    let system_prompt = format!(
+        "You are an expert {dialect_name} SQL generator. \
+        Translate the user's natural language request (English or Spanish) into a single accurate {dialect_name} query \
         grounded strictly in the provided schema. Output the SQL inside a ```sql ... ``` fenced block, \
-        followed by a 1-sentence explanation and bullet points (`- ...`) for any inferred tables, joins, or filters.";
+        followed by a 1-sentence explanation and bullet points (`- ...`) for any inferred tables, joins, or filters."
+    );
     let user_prompt = format!("Database Schema:\n{schema_ctx}\n\nRequest:\n{trimmed}");
-    let reply = call_provider(config, system_prompt, &user_prompt, false).await?;
+    let reply = call_provider(config, &system_prompt, &user_prompt, false, None).await?;
     Ok(parse_nl2sql_response(&reply))
 }
 
@@ -1059,9 +1109,10 @@ async fn call_provider(
     system_prompt: &str,
     user_prompt: &str,
     is_inline: bool,
+    fim_parts: Option<(&str, &str)>,
 ) -> Result<String> {
     let client = shared_http_client();
-    let _req_timeout = std::time::Duration::from_secs(if is_inline { 20 } else { 45 });
+    let req_timeout = std::time::Duration::from_secs(if is_inline { 20 } else { 45 });
 
     match config.provider {
         AiProvider::LocalSchema => {
@@ -1073,7 +1124,7 @@ async fn call_provider(
             let gh_token = config.copilot_github_token.trim();
             if gh_token.is_empty() {
                 return Err(anyhow!(
-                    "Not logged in to GitHub Copilot. Please open AI Settings (Ctrl+Shift+A) and authenticate with your GitHub account."
+                    "Not logged in to GitHub Copilot. Please open AI Settings (click the provider button in the toolbar) and authenticate with your GitHub account."
                 ));
             }
 
@@ -1130,6 +1181,7 @@ async fn call_provider(
 
             let resp = client
                 .post("https://api.githubcopilot.com/chat/completions")
+                .timeout(req_timeout)
                 .header("Authorization", format!("Bearer {session_token}"))
                 .header("Editor-Version", "vscode/1.90.0")
                 .header("Editor-Plugin-Version", "copilot/1.180.0")
@@ -1141,6 +1193,9 @@ async fn call_provider(
 
             if !resp.status().is_success() {
                 let status = resp.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    clear_copilot_token_cache();
+                }
                 let text = resp.text().await.unwrap_or_default();
                 return Err(anyhow!("GitHub Copilot API HTTP {status}: {text}"));
             }
@@ -1162,9 +1217,10 @@ async fn call_provider(
 
             let body = if is_inline && config.ollama_use_fim {
                 // Ultra-fast Fill-In-The-Middle (FIM) prompt for code models (Qwen2.5-Coder, DeepSeek)
+                let (fim_prefix, fim_suffix) = fim_parts.unwrap_or((user_prompt, ""));
                 json!({
                     "model": config.ollama_model,
-                    "prompt": format!("<|fim_prefix|>{user_prompt}<|fim_suffix|><|fim_middle|>"),
+                    "prompt": format!("<|fim_prefix|>{fim_prefix}<|fim_suffix|>{fim_suffix}<|fim_middle|>"),
                     "raw": true,
                     "stream": false,
                     "options": {
@@ -1192,6 +1248,7 @@ async fn call_provider(
 
             let resp = client
                 .post(&url)
+                .timeout(req_timeout)
                 .json(&body)
                 .send()
                 .await
@@ -1227,9 +1284,10 @@ async fn call_provider(
                 body["max_tokens"] = json!(max_tokens);
                 body["stop"] = json!([";", "\n\n", "```"]);
             }
-            let mut req = client.post(&url).json(&body);
-            if !config.openai_api_key.trim().is_empty() {
-                req = req.bearer_auth(config.openai_api_key.trim());
+            let api_key = resolve_api_key(&config.openai_api_key, "OPENAI_API_KEY");
+            let mut req = client.post(&url).timeout(req_timeout).json(&body);
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
             }
             let resp = req.send().await?;
             if !resp.status().is_success() {
@@ -1246,8 +1304,11 @@ async fn call_provider(
         }
 
         AiProvider::Anthropic => {
-            if config.anthropic_api_key.trim().is_empty() {
-                return Err(anyhow!("Anthropic API Key is empty in AI Settings."));
+            let api_key = resolve_api_key(&config.anthropic_api_key, "ANTHROPIC_API_KEY");
+            if api_key.is_empty() {
+                return Err(anyhow!(
+                    "Anthropic API Key is empty in AI Settings (and ANTHROPIC_API_KEY is not set)."
+                ));
             }
             let max_tokens = if is_inline {
                 config.autocomplete_max_tokens.clamp(10, 200)
@@ -1267,7 +1328,8 @@ async fn call_provider(
             }
             let resp = client
                 .post("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", config.anthropic_api_key.trim())
+                .timeout(req_timeout)
+                .header("x-api-key", &api_key)
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
                 .send()
@@ -1286,8 +1348,11 @@ async fn call_provider(
         }
 
         AiProvider::Gemini => {
-            if config.gemini_api_key.trim().is_empty() {
-                return Err(anyhow!("Gemini API Key is empty in AI Settings."));
+            let api_key = resolve_api_key(&config.gemini_api_key, "GEMINI_API_KEY");
+            if api_key.is_empty() {
+                return Err(anyhow!(
+                    "Gemini API Key is empty in AI Settings (and GEMINI_API_KEY is not set)."
+                ));
             }
             let url = format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
@@ -1309,7 +1374,8 @@ async fn call_provider(
             }
             let resp = client
                 .post(&url)
-                .header("x-goog-api-key", config.gemini_api_key.trim())
+                .timeout(req_timeout)
+                .header("x-goog-api-key", &api_key)
                 .json(&body)
                 .send()
                 .await?;
@@ -1337,36 +1403,66 @@ async fn call_provider(
             let args = &parts[1..];
 
             let mut cmd = Command::new(binary);
-            cmd.args(args);
+            cmd.args(args).kill_on_drop(true);
 
-            if config.cli_pass_via_stdin {
-                cmd.stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let mut child = cmd
-                    .spawn()
-                    .with_context(|| format!("Failed to spawn CLI command `{binary}`"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(combined_prompt.as_bytes()).await?;
+            let fut = async {
+                if config.cli_pass_via_stdin {
+                    cmd.stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                    let mut child = cmd
+                        .spawn()
+                        .with_context(|| format!("Failed to spawn CLI command `{binary}`"))?;
+                    let mut stdin = child.stdin.take();
+                    let mut stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| anyhow!("Failed to capture stdout from `{binary}`"))?;
+                    let mut stderr = child
+                        .stderr
+                        .take()
+                        .ok_or_else(|| anyhow!("Failed to capture stderr from `{binary}`"))?;
+                    let prompt_bytes = combined_prompt.as_bytes();
+                    let write_fut = async {
+                        if let Some(mut s) = stdin.take() {
+                            s.write_all(prompt_bytes).await?;
+                            drop(s);
+                        }
+                        Ok::<(), std::io::Error>(())
+                    };
+                    let mut out_buf = Vec::new();
+                    let mut err_buf = Vec::new();
+                    let read_out = async {
+                        stdout.read_to_end(&mut out_buf).await?;
+                        Ok::<(), std::io::Error>(())
+                    };
+                    let read_err = async {
+                        stderr.read_to_end(&mut err_buf).await?;
+                        Ok::<(), std::io::Error>(())
+                    };
+                    tokio::try_join!(write_fut, read_out, read_err)?;
+                    let status = child.wait().await?;
+                    if !status.success() {
+                        let stderr_str = String::from_utf8_lossy(&err_buf);
+                        return Err(anyhow!("CLI `{binary}` exited with error: {stderr_str}"));
+                    }
+                    Ok(String::from_utf8_lossy(&out_buf).trim().to_string())
+                } else {
+                    cmd.arg(&combined_prompt);
+                    let output = cmd
+                        .output()
+                        .await
+                        .with_context(|| format!("Failed to run CLI command `{binary}`"))?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        return Err(anyhow!("CLI `{binary}` exited with error: {stderr}"));
+                    }
+                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
                 }
-                let output = child.wait_with_output().await?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(anyhow!("CLI `{binary}` exited with error: {stderr}"));
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-            } else {
-                cmd.arg(&combined_prompt);
-                let output = cmd
-                    .output()
-                    .await
-                    .with_context(|| format!("Failed to run CLI command `{binary}`"))?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(anyhow!("CLI `{binary}` exited with error: {stderr}"));
-                }
-                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-            }
+            };
+            tokio::time::timeout(req_timeout, fut)
+                .await
+                .map_err(|_| anyhow!("CLI `{binary}` timed out after {}s", req_timeout.as_secs()))?
         }
     }
 }
@@ -1611,21 +1707,48 @@ pub fn clean_inline_completion_with_suffix(raw: &str, prefix: &str, suffix: &str
 }
 
 pub fn extract_sql_code_block(markdown: &str) -> Option<String> {
-    if let Some(start_idx) = markdown.find("```sql") {
-        let after = &markdown[start_idx + 6..];
-        if let Some(end_idx) = after.find("```") {
-            return Some(after[..end_idx].trim().to_string());
+    let lower = markdown.to_ascii_lowercase();
+    for tag in [
+        "```sql",
+        "```mysql",
+        "```postgresql",
+        "```postgres",
+        "```sqlite",
+    ] {
+        if let Some(start_idx) = lower.find(tag) {
+            let after_start = start_idx + tag.len();
+            if let Some(after) = markdown.get(after_start..)
+                && let Some(end_idx) = after.find("```")
+            {
+                let content = after[..end_idx].trim();
+                if !content.is_empty() {
+                    return Some(content.to_string());
+                }
+            }
         }
     }
     if let Some(start_idx) = markdown.find("```") {
         let after = &markdown[start_idx + 3..];
-        if let Some(end_idx) = after.find("```") {
-            let candidate = after[..end_idx].trim();
-            if candidate.to_uppercase().contains("SELECT")
-                || candidate.to_uppercase().contains("UPDATE")
-                || candidate.to_uppercase().contains("INSERT")
-                || candidate.to_uppercase().contains("CREATE")
-                || candidate.to_uppercase().contains("ALTER")
+        let after_lang = if let Some(nl) = after.find('\n') {
+            let header = after[..nl].trim();
+            if !header.contains(' ') {
+                &after[nl + 1..]
+            } else {
+                after
+            }
+        } else {
+            after
+        };
+        if let Some(end_idx) = after_lang.find("```") {
+            let candidate = after_lang[..end_idx].trim();
+            let upper = candidate.to_ascii_uppercase();
+            let keywords = [
+                "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "SHOW", "EXPLAIN", "PRAGMA",
+                "CREATE", "ALTER", "DROP", "DESCRIBE",
+            ];
+            if upper
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|w| keywords.contains(&w))
             {
                 return Some(candidate.to_string());
             }
@@ -1648,9 +1771,12 @@ pub struct QueryOptimizationReport {
 }
 
 fn extract_json_block(raw: &str) -> Option<&str> {
-    if let Some(start) = raw.find("```json") {
-        let rest = &raw[start + "```json".len()..];
-        if let Some(end) = rest.find("```") {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(start) = lower.find("```json") {
+        let rest_start = start + "```json".len();
+        if let Some(rest) = raw.get(rest_start..)
+            && let Some(end) = rest.find("```")
+        {
             return Some(rest[..end].trim());
         }
     }
@@ -1689,7 +1815,8 @@ pub fn parse_optimization_report(raw: &str) -> QueryOptimizationReport {
         let trimmed = line.trim();
         let upper = trimmed.to_ascii_uppercase();
         if upper.contains("CREATE INDEX")
-            && let Some(idx) = trimmed.find("CREATE ")
+            && let Some(idx) = upper.find("CREATE ")
+            && trimmed.is_char_boundary(idx)
         {
             suggested_indexes.push(trimmed[idx..].trim_matches('`').to_string());
         } else if (trimmed.starts_with("- ") || trimmed.starts_with("* "))
@@ -1711,6 +1838,7 @@ pub fn parse_optimization_report(raw: &str) -> QueryOptimizationReport {
 
 pub async fn diagnose_query_plan(
     config: &AiConfig,
+    dialect: crate::dialect::Dialect,
     sql: &str,
     plan_output: &str,
     schema: Option<&DatabaseSchema>,
@@ -1719,12 +1847,15 @@ pub async fn diagnose_query_plan(
         .map(|s| build_nl2sql_schema_context(s, 6_000))
         .unwrap_or_else(|| "No schema metadata available.".to_string());
 
-    let system_prompt = "You are a senior MySQL/MariaDB query performance engineer. Analyze the SQL query, its EXPLAIN / EXPLAIN ANALYZE plan, and the table schema. Respond ONLY with valid JSON matching this schema: {\"summary\": \"concise plain-English explanation of what the plan does and main cost drivers\", \"bottlenecks\": [\"short tag or issue\", ...], \"suggested_indexes\": [\"CREATE INDEX idx_name ON table(col);\", ...], \"rewritten_sql\": \"optional optimized SQL query or null\"}.";
+    let dialect_name = dialect.display_name();
+    let system_prompt = format!(
+        "You are a senior {dialect_name} query performance engineer. Analyze the SQL query, its EXPLAIN / EXPLAIN ANALYZE plan, and the table schema. Respond ONLY with valid JSON matching this schema: {{\"summary\": \"concise plain-English explanation of what the plan does and main cost drivers\", \"bottlenecks\": [\"short tag or issue\", ...], \"suggested_indexes\": [\"CREATE INDEX idx_name ON table(col);\", ...], \"rewritten_sql\": \"optional optimized SQL query or null\"}}."
+    );
 
     let user_prompt =
         format!("Schema:\n{schema_ctx}\n\nSQL Query:\n{sql}\n\nExecution Plan:\n{plan_output}");
 
-    let raw = call_provider(config, system_prompt, &user_prompt, false).await?;
+    let raw = call_provider(config, &system_prompt, &user_prompt, false, None).await?;
     Ok(parse_optimization_report(&raw))
 }
 
@@ -2158,7 +2289,7 @@ pub async fn request_sql_error_fix(
     user_prompt.push_str(error_msg.trim());
 
     let started = std::time::Instant::now();
-    match call_provider(config, &system_prompt, &user_prompt, false).await {
+    match call_provider(config, &system_prompt, &user_prompt, false, None).await {
         Ok(raw) => {
             tracing::debug!(
                 provider = ?config.provider,

@@ -3,14 +3,23 @@ use super::super::*;
 impl MysqlRustyApp {
     pub(crate) fn render_ai_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_ai_settings_modal {
+            self.ai_settings_backup = None;
             return;
         }
+        if self.ai_settings_backup.is_none() {
+            self.ai_settings_backup = Some((
+                self.config.ai.clone(),
+                self.config.ui.clone(),
+                self.config.query.clone(),
+            ));
+        }
         let pal = self.effective_palette(ctx);
-        let mut open = self.show_ai_settings_modal;
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut should_save = false;
         let mut cancel_clicked = false;
 
         egui::Window::new("AI Autocomplete & Provider Settings")
+            .id(egui::Id::unique("ai_settings_modal_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -101,6 +110,7 @@ impl MysqlRustyApp {
                                             self.config.ai.copilot_github_token.clear();
                                             self.config.ai.copilot_session_token.clear();
                                             self.config.ai.copilot_token_expires_at = 0;
+                                            crate::ai::clear_copilot_token_cache();
                                             self.copilot_auth_status = "Disconnected from GitHub Copilot.".to_string();
                                         }
                                     });
@@ -428,14 +438,25 @@ impl MysqlRustyApp {
                 });
             });
 
-        self.show_ai_settings_modal = open && !cancel_clicked;
         if should_save {
-            let _ = self.config.save();
+            self.ai_settings_backup = None;
+            if let Err(e) = self.config.save_with_secrets() {
+                self.status_banner = format!("Saved AI settings, but keyring error: {e}");
+            } else {
+                self.status_banner = format!(
+                    "Saved AI configuration ({})",
+                    self.config.ai.provider.label()
+                );
+            }
             self.show_ai_settings_modal = false;
-            self.status_banner = format!(
-                "Saved AI configuration ({})",
-                self.config.ai.provider.label()
-            );
+        } else if !open || cancel_clicked {
+            if let Some((ai, ui_cfg, query_cfg)) = self.ai_settings_backup.take() {
+                self.config.ai = ai;
+                self.config.ui = ui_cfg;
+                self.config.query = query_cfg;
+                crate::apply_locale(&self.config.ui.language);
+            }
+            self.show_ai_settings_modal = false;
         }
     }
 }

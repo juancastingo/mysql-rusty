@@ -22,6 +22,7 @@ pub struct Palette {
     pub accent_text: Color32,
     pub success: Color32,
     pub success_bg: Color32,
+    pub success_button: Color32,
     pub warning: Color32,
     pub warning_bg: Color32,
     pub danger: Color32,
@@ -61,7 +62,7 @@ impl Palette {
         let fill = if self.is_dark {
             Color32::from_rgb(14, 116, 144) // Cyan 700
         } else {
-            Color32::from_rgb(2, 132, 199) // Sky 600
+            Color32::from_rgb(3, 105, 161) // Sky 700
         };
         egui::Button::new(RichText::new(text.into()).color(Color32::WHITE).strong())
             .fill(fill)
@@ -69,12 +70,15 @@ impl Palette {
             .corner_radius(CornerRadius::same(6))
     }
 
+    pub fn success_button(&self, text: impl Into<String>) -> egui::Button<'static> {
+        egui::Button::new(RichText::new(text.into()).color(Color32::WHITE).strong())
+            .fill(self.success_button)
+            .stroke(Stroke::new(1.0, self.success))
+            .corner_radius(CornerRadius::same(6))
+    }
+
     pub fn danger_button(&self, text: impl Into<String>) -> egui::Button<'static> {
-        let fill = if self.is_dark {
-            Color32::from_rgb(185, 28, 28) // Red 700
-        } else {
-            Color32::from_rgb(220, 38, 38) // Red 600
-        };
+        let fill = Color32::from_rgb(185, 28, 28); // Red 700 (WCAG AA >= 6.5:1 with white)
         egui::Button::new(RichText::new(text.into()).color(Color32::WHITE).strong())
             .fill(fill)
             .stroke(Stroke::new(1.0, self.danger))
@@ -196,12 +200,18 @@ impl Palette {
                 Color32::from_rgb(r, g, b),
                 Color32::from_rgb(r / 5, g / 5, b / 5),
             )
+        } else if (r, g, b) == (234, 179, 8) {
+            // Staging amber: explicit WCAG AA high-contrast pairing
+            (
+                Color32::from_rgb(146, 64, 14),
+                Color32::from_rgb(254, 243, 199),
+            )
         } else {
-            // Darken bright env colors for legibility on light badge tint
+            // Darken bright env colors for >= 4.5:1 legibility on light badge tint
             let fg = Color32::from_rgb(
-                (r as u16 * 65 / 100) as u8,
-                (g as u16 * 65 / 100) as u8,
-                (b as u16 * 65 / 100) as u8,
+                (r as u16 * 50 / 100) as u8,
+                (g as u16 * 50 / 100) as u8,
+                (b as u16 * 50 / 100) as u8,
             );
             let bg = Color32::from_rgb(
                 235u8.saturating_add((r / 12).min(20)),
@@ -235,7 +245,7 @@ pub fn dark_palette() -> Palette {
         type_: Color32::from_rgb(45, 212, 191),   // Teal 400
         string: Color32::from_rgb(163, 230, 53),  // Lime 400
         number: Color32::from_rgb(251, 146, 60),  // Orange 400
-        comment: Color32::from_rgb(100, 116, 139), // Slate 500
+        comment: Color32::from_rgb(132, 148, 170), // >= 4.5:1 on editor_bg
         operator: Color32::from_rgb(148, 163, 184), // Slate 400
         identifier: Color32::from_rgb(226, 232, 240), // Slate 200
         punctuation: Color32::from_rgb(148, 163, 184),
@@ -246,6 +256,7 @@ pub fn dark_palette() -> Palette {
         accent_text: Color32::from_rgb(125, 211, 252), // Sky 300
         success: Color32::from_rgb(52, 211, 153), // Emerald 400
         success_bg: Color32::from_rgb(6, 78, 59), // Emerald 900
+        success_button: Color32::from_rgb(4, 120, 87), // Emerald 700
         warning: Color32::from_rgb(251, 191, 36), // Amber 400
         warning_bg: Color32::from_rgb(66, 46, 10), // Deep amber
         danger: Color32::from_rgb(248, 113, 113), // Red 400
@@ -291,7 +302,7 @@ pub fn nord_palette() -> Palette {
         type_: Color32::from_rgb(143, 188, 187),    // Nord7
         string: Color32::from_rgb(163, 190, 140),   // Nord14
         number: Color32::from_rgb(208, 135, 112),   // Nord12
-        comment: Color32::from_rgb(124, 136, 158),
+        comment: Color32::from_rgb(142, 154, 176),
         operator: Color32::from_rgb(180, 190, 208),
         identifier: Color32::from_rgb(229, 233, 240), // Nord5
         punctuation: Color32::from_rgb(180, 190, 208),
@@ -302,6 +313,7 @@ pub fn nord_palette() -> Palette {
         accent_text: Color32::from_rgb(168, 218, 232),
         success: Color32::from_rgb(163, 190, 140), // Nord14
         success_bg: Color32::from_rgb(40, 58, 44),
+        success_button: Color32::from_rgb(4, 120, 87),
         warning: Color32::from_rgb(235, 203, 139), // Nord13
         warning_bg: Color32::from_rgb(72, 60, 34),
         danger: Color32::from_rgb(235, 130, 140),
@@ -323,7 +335,7 @@ pub fn nord_palette() -> Palette {
         // Text (Nord Snow Storm)
         text_primary: Color32::from_rgb(236, 239, 244), // Nord6
         text_secondary: Color32::from_rgb(216, 222, 233), // Nord4
-        muted_text: Color32::from_rgb(152, 164, 184),
+        muted_text: Color32::from_rgb(172, 184, 204),
 
         // Chrome, tabs & grid
         tab_active_bg: Color32::from_rgb(44, 62, 78),
@@ -347,7 +359,7 @@ pub fn dracula_palette() -> Palette {
         type_: Color32::from_rgb(139, 233, 253),   // Cyan
         string: Color32::from_rgb(241, 250, 140),  // Yellow
         number: Color32::from_rgb(189, 147, 249),  // Purple
-        comment: Color32::from_rgb(122, 134, 174),
+        comment: Color32::from_rgb(142, 154, 192),
         operator: Color32::from_rgb(255, 121, 198),
         identifier: Color32::from_rgb(248, 248, 242),
         punctuation: Color32::from_rgb(188, 194, 214),
@@ -358,6 +370,7 @@ pub fn dracula_palette() -> Palette {
         accent_text: Color32::from_rgb(212, 184, 255),
         success: Color32::from_rgb(80, 250, 123),
         success_bg: Color32::from_rgb(22, 64, 38),
+        success_button: Color32::from_rgb(4, 120, 87),
         warning: Color32::from_rgb(255, 184, 108),
         warning_bg: Color32::from_rgb(74, 50, 24),
         danger: Color32::from_rgb(255, 110, 110),
@@ -403,7 +416,7 @@ pub fn catppuccin_palette() -> Palette {
         type_: Color32::from_rgb(148, 226, 213),    // Teal
         string: Color32::from_rgb(166, 227, 161),   // Green
         number: Color32::from_rgb(250, 179, 135),   // Peach
-        comment: Color32::from_rgb(127, 132, 156),  // Overlay1
+        comment: Color32::from_rgb(142, 148, 174),
         operator: Color32::from_rgb(137, 220, 235), // Sky
         identifier: Color32::from_rgb(205, 214, 244), // Text
         punctuation: Color32::from_rgb(147, 153, 178), // Overlay2
@@ -414,6 +427,7 @@ pub fn catppuccin_palette() -> Palette {
         accent_text: Color32::from_rgb(166, 200, 255),
         success: Color32::from_rgb(166, 227, 161), // Green
         success_bg: Color32::from_rgb(30, 58, 40),
+        success_button: Color32::from_rgb(4, 120, 87),
         warning: Color32::from_rgb(249, 226, 175), // Yellow
         warning_bg: Color32::from_rgb(68, 56, 30),
         danger: Color32::from_rgb(243, 139, 168), // Red
@@ -459,7 +473,7 @@ pub fn light_palette() -> Palette {
         type_: Color32::from_rgb(15, 118, 110),    // Teal 700
         string: Color32::from_rgb(21, 128, 61),    // Green 700
         number: Color32::from_rgb(194, 65, 12),    // Orange 700
-        comment: Color32::from_rgb(100, 116, 139), // Slate 500
+        comment: Color32::from_rgb(71, 85, 105),   // Slate 600
         operator: Color32::from_rgb(71, 85, 105),  // Slate 600
         identifier: Color32::from_rgb(15, 23, 42), // Slate 900
         punctuation: Color32::from_rgb(71, 85, 105),
@@ -470,6 +484,7 @@ pub fn light_palette() -> Palette {
         accent_text: Color32::from_rgb(3, 105, 161), // Sky 700
         success: Color32::from_rgb(21, 128, 61),     // Green 700
         success_bg: Color32::from_rgb(220, 252, 231), // Green 100
+        success_button: Color32::from_rgb(21, 128, 61), // Green 700
         warning: Color32::from_rgb(161, 98, 7),      // Yellow 700
         warning_bg: Color32::from_rgb(254, 249, 195), // Yellow 100
         danger: Color32::from_rgb(185, 28, 28),      // Red 700
@@ -491,7 +506,7 @@ pub fn light_palette() -> Palette {
         // Text
         text_primary: Color32::from_rgb(15, 23, 42), // Slate 900
         text_secondary: Color32::from_rgb(51, 65, 85), // Slate 700
-        muted_text: Color32::from_rgb(100, 116, 139), // Slate 500
+        muted_text: Color32::from_rgb(71, 85, 105),  // Slate 600
 
         // Chrome, tabs & grid
         tab_active_bg: Color32::from_rgb(224, 242, 254), // Sky 100
@@ -549,6 +564,16 @@ mod tests {
                 contrast_ratio(pal.text_secondary, pal.card_bg)
             );
             assert!(
+                contrast_ratio(pal.muted_text, pal.card_bg) >= 4.5,
+                "{name}: muted_text contrast on card_bg should be >= 4.5:1 (got {:.2})",
+                contrast_ratio(pal.muted_text, pal.card_bg)
+            );
+            assert!(
+                contrast_ratio(pal.comment, pal.editor_bg) >= 4.5,
+                "{name}: comment contrast on editor_bg should be >= 4.5:1 (got {:.2})",
+                contrast_ratio(pal.comment, pal.editor_bg)
+            );
+            assert!(
                 contrast_ratio(pal.accent_text, pal.card_bg) >= 4.5,
                 "{name}: accent_text contrast on card_bg should be >= 4.5:1 (got {:.2})",
                 contrast_ratio(pal.accent_text, pal.card_bg)
@@ -568,6 +593,37 @@ mod tests {
                 "{name}: success contrast on success_bg should be >= 4.5:1 (got {:.2})",
                 contrast_ratio(pal.success, pal.success_bg)
             );
+            let primary_fill = if pal.is_dark {
+                Color32::from_rgb(14, 116, 144)
+            } else {
+                Color32::from_rgb(3, 105, 161)
+            };
+            assert!(
+                contrast_ratio(Color32::WHITE, primary_fill) >= 4.5,
+                "{name}: primary_button contrast should be >= 4.5:1 (got {:.2})",
+                contrast_ratio(Color32::WHITE, primary_fill)
+            );
+            assert!(
+                contrast_ratio(Color32::WHITE, pal.success_button) >= 4.5,
+                "{name}: success_button contrast should be >= 4.5:1 (got {:.2})",
+                contrast_ratio(Color32::WHITE, pal.success_button)
+            );
+            assert!(
+                contrast_ratio(Color32::WHITE, Color32::from_rgb(185, 28, 28)) >= 4.5,
+                "{name}: danger_button contrast should be >= 4.5:1"
+            );
+            for (env_name, rgb) in [
+                ("Dev", (34, 197, 94)),
+                ("Staging", (234, 179, 8)),
+                ("Prod", (239, 68, 68)),
+            ] {
+                let (fg, bg) = pal.env_badge_colors(rgb.0, rgb.1, rgb.2);
+                assert!(
+                    contrast_ratio(fg, bg) >= 4.5,
+                    "{name}: env badge {env_name} contrast should be >= 4.5:1 (got {:.2})",
+                    contrast_ratio(fg, bg)
+                );
+            }
         }
     }
 }

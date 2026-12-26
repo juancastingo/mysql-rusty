@@ -25,6 +25,18 @@ impl Dialect {
         }
     }
 
+    pub fn quote_table_ref(&self, table_ref: &str) -> String {
+        let trimmed = table_ref.trim();
+        if let Some((schema, tbl)) = trimmed.split_once('.') {
+            let s = schema.trim().trim_matches(|c| c == '`' || c == '"');
+            let t = tbl.trim().trim_matches(|c| c == '`' || c == '"');
+            self.quote_qualified(s, t)
+        } else {
+            let t = trimmed.trim_matches(|c| c == '`' || c == '"');
+            self.quote_ident(t)
+        }
+    }
+
     pub fn string_literal(&self, s: &str) -> String {
         match self {
             Self::MySql => {
@@ -33,12 +45,54 @@ impl Dialect {
                     .replace('\'', "''")
                     .replace('\n', "\\n")
                     .replace('\r', "\\r")
-                    .replace('\0', "\\0");
+                    .replace('\0', "\\0")
+                    .replace('\x1a', "\\Z");
                 format!("'{escaped}'")
             }
             Self::Postgres | Self::Sqlite => {
                 let escaped = s.replace('\'', "''");
                 format!("'{escaped}'")
+            }
+        }
+    }
+
+    pub fn bytes_literal(&self, bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(bytes.len() * 2 + 12);
+        match self {
+            Self::MySql | Self::Sqlite => {
+                hex.push_str("X'");
+                for b in bytes {
+                    let _ = write!(hex, "{b:02X}");
+                }
+                hex.push('\'');
+            }
+            Self::Postgres => {
+                hex.push_str("'\\x");
+                for b in bytes {
+                    let _ = write!(hex, "{b:02X}");
+                }
+                hex.push_str("'::bytea");
+            }
+        }
+        hex
+    }
+
+    pub fn bool_literal(&self, b: bool) -> &'static str {
+        match self {
+            Self::Postgres => {
+                if b {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                }
+            }
+            Self::MySql | Self::Sqlite => {
+                if b {
+                    "1"
+                } else {
+                    "0"
+                }
             }
         }
     }

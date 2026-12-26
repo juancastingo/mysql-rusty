@@ -99,6 +99,7 @@ pub fn orders_table() -> TableSchema {
 
 pub fn sample_result() -> QueryResult {
     QueryResult {
+        result_id: crate::db::next_result_id(),
         sql: "SELECT id, name, bio, score FROM users".to_string(),
         database: "app_db".to_string(),
         columns: vec![

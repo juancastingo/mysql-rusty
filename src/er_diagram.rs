@@ -145,17 +145,18 @@ pub fn compute_auto_layout(schema: &DatabaseSchema) -> HashMap<String, Pos2> {
     }
 
     let x_spacing = 300.0;
-    let y_spacing = 240.0;
     let start_x = 40.0;
     let start_y = 40.0;
 
     for (l_idx, nodes) in layers.iter().enumerate() {
-        for (slot_idx, &tbl_idx) in nodes.iter().enumerate() {
-            let pos = Pos2::new(
-                start_x + (l_idx as f32) * x_spacing,
-                start_y + (slot_idx as f32) * y_spacing,
-            );
-            positions.insert(schema.tables[tbl_idx].name.clone(), pos);
+        let mut cur_y = start_y;
+        for &tbl_idx in nodes {
+            let tbl = &schema.tables[tbl_idx];
+            let visible_cols = tbl.columns.len().min(12) as f32;
+            let card_h = 28.0 + visible_cols * 18.0 + 12.0;
+            let pos = Pos2::new(start_x + (l_idx as f32) * x_spacing, cur_y);
+            positions.insert(tbl.name.clone(), pos);
+            cur_y += card_h + 40.0;
         }
     }
     positions
@@ -355,7 +356,12 @@ impl ErCanvasState {
         self.pan_offset = Vec2::ZERO;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, schema: &DatabaseSchema) -> Response {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        schema: &DatabaseSchema,
+        pal: &crate::theme::Palette,
+    ) -> Response {
         // Auto-layout on database change or when first loaded
         if self.last_db_name != schema.name || self.node_positions.is_empty() {
             self.last_db_name = schema.name.clone();
@@ -363,7 +369,7 @@ impl ErCanvasState {
         }
 
         // Top Toolbar
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new(format!(
                     "ER Diagram: `{}` ({} tables)",
@@ -371,7 +377,7 @@ impl ErCanvasState {
                     schema.tables.len()
                 ))
                 .strong()
-                .color(Color32::from_rgb(56, 189, 248)),
+                .color(pal.accent_text),
             );
             ui.separator();
 
@@ -419,19 +425,38 @@ impl ErCanvasState {
             ui.label(
                 egui::RichText::new(format!("{:.0}%", self.zoom * 100.0))
                     .small()
-                    .color(Color32::from_rgb(148, 163, 184)),
+                    .color(pal.muted_text),
             );
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Tip: Drag nodes to move • Drag background to pan • Scroll to zoom",
-                    )
-                    .weak()
-                    .small(),
-                );
-            });
+            ui.label(
+                egui::RichText::new(
+                    "Tip: Drag nodes to move • Drag background to pan • Scroll to zoom",
+                )
+                .color(pal.muted_text)
+                .small(),
+            );
         });
+        if let Some(status) = self.export_status.clone() {
+            let is_err = status.to_ascii_lowercase().contains("failed");
+            let (bg, border) = if is_err {
+                (pal.danger_bg, pal.danger)
+            } else {
+                (pal.success_bg, pal.success)
+            };
+            let mut dismiss = false;
+            pal.banner_frame(bg, border).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&status).small().color(pal.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("x").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+            if dismiss {
+                self.export_status = None;
+            }
+        }
         ui.separator();
 
         let available_size = ui.available_size();
@@ -439,7 +464,7 @@ impl ErCanvasState {
         let canvas_rect = response.rect;
         let origin = canvas_rect.min;
 
-        // Mouse pan & zoom
+        // Mouse zoom
         if response.hovered() {
             let scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll_delta != 0.0 {
@@ -450,31 +475,6 @@ impl ErCanvasState {
                     self.pan_offset += mouse_offset * (1.0 - new_zoom / self.zoom);
                 }
                 self.zoom = new_zoom;
-            }
-        }
-
-        // Background canvas dragging (pan)
-        if response.dragged() && self.dragged_node.is_none() {
-            self.pan_offset += response.drag_delta();
-        }
-
-        // Draw background grid dots
-        let grid_spacing = 30.0 * self.zoom;
-        if grid_spacing > 12.0 {
-            let offset_x = (origin.x + self.pan_offset.x) % grid_spacing;
-            let offset_y = (origin.y + self.pan_offset.y) % grid_spacing;
-            let mut x = origin.x + offset_x;
-            while x < canvas_rect.max.x {
-                let mut y = origin.y + offset_y;
-                while y < canvas_rect.max.y {
-                    painter.circle_filled(
-                        Pos2::new(x, y),
-                        1.0,
-                        Color32::from_rgba_unmultiplied(100, 116, 139, 45),
-                    );
-                    y += grid_spacing;
-                }
-                x += grid_spacing;
             }
         }
 
@@ -510,24 +510,36 @@ impl ErCanvasState {
             }
         }
 
-        // Handle dragging node boxes
+        // Hit-test node boxes in reverse draw order before background pan
         if response.drag_started()
-            && let Some(mouse_pos) = response.hover_pos()
+            && let Some(mouse_pos) = response.interact_pointer_pos().or(response.hover_pos())
         {
-            for (tbl_name, rect) in &table_rects {
-                if rect.contains(mouse_pos) {
-                    self.dragged_node = Some(tbl_name.clone());
+            for table in schema.tables.iter().rev() {
+                if let Some(rect) = table_rects.get(&table.name)
+                    && rect.contains(mouse_pos)
+                {
+                    self.dragged_node = Some(table.name.clone());
                     break;
                 }
             }
         }
 
-        if response.dragged()
-            && let Some(dragged) = &self.dragged_node
-        {
-            let delta = response.drag_delta() / self.zoom;
-            if let Some(pos) = self.node_positions.get_mut(dragged) {
-                *pos += delta;
+        if response.dragged() {
+            if let Some(dragged) = &self.dragged_node {
+                let delta = response.drag_delta() / self.zoom;
+                if let Some(pos) = self.node_positions.get_mut(dragged) {
+                    *pos += delta;
+                }
+                if let Some(rect) = table_rects.get_mut(dragged) {
+                    *rect = rect.translate(response.drag_delta());
+                }
+                for ((t_name, _), y) in col_anchor_y.iter_mut() {
+                    if t_name == dragged {
+                        *y += response.drag_delta().y;
+                    }
+                }
+            } else {
+                self.pan_offset += response.drag_delta();
             }
         }
 
@@ -535,12 +547,31 @@ impl ErCanvasState {
             self.dragged_node = None;
         }
 
-        // Hover tracking
+        // Draw background grid dots with rem_euclid for seamless negative pan
+        let grid_spacing = 30.0 * self.zoom;
+        if grid_spacing > 12.0 {
+            let dot_color = pal.muted_text.gamma_multiply(0.32);
+            let offset_x = self.pan_offset.x.rem_euclid(grid_spacing);
+            let offset_y = self.pan_offset.y.rem_euclid(grid_spacing);
+            let mut x = canvas_rect.min.x + offset_x;
+            while x < canvas_rect.max.x {
+                let mut y = canvas_rect.min.y + offset_y;
+                while y < canvas_rect.max.y {
+                    painter.circle_filled(Pos2::new(x, y), 1.0, dot_color);
+                    y += grid_spacing;
+                }
+                x += grid_spacing;
+            }
+        }
+
+        // Hover tracking in reverse draw order
         self.hovered_node = None;
         if let Some(mouse_pos) = response.hover_pos() {
-            for (tbl_name, rect) in &table_rects {
-                if rect.contains(mouse_pos) {
-                    self.hovered_node = Some(tbl_name.clone());
+            for table in schema.tables.iter().rev() {
+                if let Some(rect) = table_rects.get(&table.name)
+                    && rect.contains(mouse_pos)
+                {
+                    self.hovered_node = Some(table.name.clone());
                     break;
                 }
             }
@@ -588,13 +619,10 @@ impl ErCanvasState {
                     || self.hovered_node.as_ref() == Some(&fk.referenced_table);
 
                 let (curve_color, stroke_width) = if is_hovered {
-                    (
-                        Color32::from_rgb(236, 72, 153),
-                        2.8 * self.zoom.clamp(0.8, 1.5),
-                    )
+                    (pal.accent, 2.8 * self.zoom.clamp(0.8, 1.5))
                 } else {
                     (
-                        Color32::from_rgba_unmultiplied(168, 85, 247, 180),
+                        pal.purple.gamma_multiply(0.75),
                         1.6 * self.zoom.clamp(0.8, 1.5),
                     )
                 };
@@ -626,28 +654,32 @@ impl ErCanvasState {
             let Some(rect) = table_rects.get(&table.name).cloned() else {
                 continue;
             };
+            let node_clip = rect.intersect(canvas_rect);
+            if !node_clip.is_positive() {
+                continue;
+            }
 
             let is_hovered = self.hovered_node.as_ref() == Some(&table.name);
             let is_dragged = self.dragged_node.as_ref() == Some(&table.name);
 
             let border_stroke = if is_dragged {
-                Stroke::new(2.0, Color32::from_rgb(236, 72, 153))
+                Stroke::new(2.0, pal.purple)
             } else if is_hovered {
-                Stroke::new(2.0, Color32::from_rgb(56, 189, 248))
+                Stroke::new(2.0, pal.accent)
             } else {
-                Stroke::new(1.0, Color32::from_rgb(71, 85, 105))
+                Stroke::new(1.0, pal.card_border)
             };
 
             // Node body background
-            painter.rect_filled(rect, 6.0 * self.zoom, Color32::from_rgb(15, 23, 42));
+            painter.rect_filled(rect, 6.0 * self.zoom, pal.surface_bg);
             painter.rect_stroke(rect, 6.0 * self.zoom, border_stroke, StrokeKind::Middle);
 
             // Node header
             let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_height));
-            let header_fill = if is_hovered {
-                Color32::from_rgb(30, 58, 138) // Blue tint
+            let header_fill = if is_hovered || is_dragged {
+                pal.accent_bg
             } else {
-                Color32::from_rgb(30, 41, 59) // Slate 800
+                pal.card_bg
             };
             painter.rect_filled(
                 header_rect,
@@ -660,14 +692,15 @@ impl ErCanvasState {
                 header_fill,
             );
 
-            // Table icon and title
-            let title_text = table.name.clone();
-            painter.text(
+            let clipped_painter = painter.with_clip_rect(node_clip);
+
+            // Table title
+            clipped_painter.text(
                 Pos2::new(header_rect.min.x + 8.0 * self.zoom, header_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                title_text,
+                &table.name,
                 font_title.clone(),
-                Color32::from_rgb(241, 245, 249),
+                pal.text_primary,
             );
 
             // Column rows
@@ -686,13 +719,13 @@ impl ErCanvasState {
                 };
 
                 let col_name_color = if col.is_primary_key {
-                    Color32::from_rgb(251, 191, 36) // Amber
+                    pal.warning
                 } else {
-                    Color32::from_rgb(226, 232, 240)
+                    pal.text_primary
                 };
 
                 let line_text = format!("{badge}{}", col.name);
-                painter.text(
+                clipped_painter.text(
                     text_pos,
                     egui::Align2::LEFT_CENTER,
                     line_text,
@@ -702,23 +735,23 @@ impl ErCanvasState {
 
                 // Right-aligned column type
                 let type_pos = Pos2::new(rect.max.x - 8.0 * self.zoom, y);
-                painter.text(
+                clipped_painter.text(
                     type_pos,
                     egui::Align2::RIGHT_CENTER,
                     &col.data_type,
                     font_col.clone(),
-                    Color32::from_rgb(148, 163, 184),
+                    pal.muted_text,
                 );
             }
 
             if table.columns.len() > 12 {
                 let y = rect.min.y + header_height + (12.0 * row_height) + 4.0 * self.zoom;
-                painter.text(
+                clipped_painter.text(
                     Pos2::new(rect.center().x, y),
                     egui::Align2::CENTER_CENTER,
                     format!("+ {} more columns", table.columns.len() - 12),
                     font_col.clone(),
-                    Color32::from_rgb(100, 116, 139),
+                    pal.muted_text,
                 );
             }
         }
