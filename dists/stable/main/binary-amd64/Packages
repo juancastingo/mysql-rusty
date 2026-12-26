@@ -2,13 +2,13 @@ Package: mysql-rusty
 Version: 0.1.0-1
 Architecture: amd64
 Maintainer: juancastingo
-Installed-Size: 29806
+Installed-Size: 29968
 Depends: libc6 (>= 2.35)
 Filename: pool/main/mysql-rusty_0.1.0-1_amd64.deb
-Size: 9737900
-MD5sum: f17f61e55a86b185d04b6d55bf90cc66
-SHA1: d782343fcdea20adb77bab1791e902fde24e837a
-SHA256: 8f6992edc71ee174fc4671867e91a4f6f0e738c3a708f4df9748a78ddcd8de32
+Size: 9828344
+MD5sum: 1afc3fc4766188e1e7b692ff04046e0c
+SHA1: 4c1b961d8666ad4a466de4f688b2671e33dd2049
+SHA256: cf190943fe19e84b9a6883320dfa184cbcf0668a2041c53d9cf3042b67383dcd
 Section: database
 Priority: optional
 Homepage: https://github.com/juancastingo/mysql-rusty
