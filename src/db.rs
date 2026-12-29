@@ -466,12 +466,15 @@ fn is_mysql_conn_err(err: &mysql_async::Error) -> bool {
     }
 }
 
+const EDITOR_PING_IDLE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub enum ActiveSession {
     RealMysql {
         pool: Pool,
         editor_conn: Arc<tokio::sync::Mutex<Option<mysql_async::Conn>>>,
         editor_current_db: Arc<tokio::sync::Mutex<Option<String>>>,
         editor_conn_id: Arc<std::sync::atomic::AtomicU64>,
+        editor_last_used: Arc<std::sync::Mutex<Instant>>,
         read_only: bool,
         _ssh_guard: Option<Arc<Mutex<SshTunnelGuard>>>,
     },
@@ -844,6 +847,7 @@ impl ActiveSession {
             editor_conn: Arc::new(tokio::sync::Mutex::new(Some(editor))),
             editor_current_db: Arc::new(tokio::sync::Mutex::new(None)),
             editor_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(editor_id)),
+            editor_last_used: Arc::new(std::sync::Mutex::new(Instant::now())),
             read_only: profile.read_only,
             _ssh_guard: ssh_guard,
         })
@@ -909,12 +913,23 @@ impl ActiveSession {
         slot: &'a Arc<tokio::sync::Mutex<Option<mysql_async::Conn>>>,
         current_db: &Arc<tokio::sync::Mutex<Option<String>>>,
         conn_id_atomic: &Arc<std::sync::atomic::AtomicU64>,
+        last_used: &Arc<std::sync::Mutex<Instant>>,
         read_only: bool,
     ) -> Result<tokio::sync::MutexGuard<'a, Option<mysql_async::Conn>>> {
         let mut guard = slot.lock().await;
+        let idle = last_used
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(EDITOR_PING_IDLE_THRESHOLD);
         let needs_reconnect = match guard.as_mut() {
             None => true,
-            Some(conn) => conn.ping().await.is_err(),
+            Some(conn) => {
+                if idle >= EDITOR_PING_IDLE_THRESHOLD {
+                    conn.ping().await.is_err()
+                } else {
+                    false
+                }
+            }
         };
         if needs_reconnect {
             *guard = None;
@@ -926,6 +941,9 @@ impl ActiveSession {
             }
             conn_id_atomic.store(u64::from(conn.id()), std::sync::atomic::Ordering::Relaxed);
             *guard = Some(conn);
+        }
+        if let Ok(mut t) = last_used.lock() {
+            *t = Instant::now();
         }
         Ok(guard)
     }
@@ -1259,6 +1277,7 @@ impl ActiveSession {
                 editor_conn,
                 editor_current_db,
                 editor_conn_id,
+                editor_last_used,
                 read_only,
                 ..
             } => {
@@ -1268,6 +1287,7 @@ impl ActiveSession {
                     editor_conn,
                     editor_current_db,
                     editor_conn_id,
+                    editor_last_used,
                     *read_only,
                 )
                 .await?;
@@ -1372,6 +1392,9 @@ impl ActiveSession {
 
                 // Stream completed cleanly — return socket to editor_conn slot.
                 editor_conn_id.store(conn_id_saved, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut t) = editor_last_used.lock() {
+                    *t = Instant::now();
+                }
                 *guard = Some(conn);
 
                 let duration_ms = start.elapsed().as_millis() as u64;
@@ -1522,6 +1545,7 @@ impl ActiveSession {
                 editor_conn,
                 editor_current_db,
                 editor_conn_id,
+                editor_last_used,
                 read_only,
                 ..
             } => {
@@ -1535,6 +1559,7 @@ impl ActiveSession {
                     editor_conn,
                     editor_current_db,
                     editor_conn_id,
+                    editor_last_used,
                     *read_only,
                 )
                 .await?;
@@ -1671,6 +1696,7 @@ impl ActiveSession {
                 editor_conn,
                 editor_current_db,
                 editor_conn_id,
+                editor_last_used,
                 read_only,
                 ..
             } => {
@@ -1684,6 +1710,7 @@ impl ActiveSession {
                     editor_conn,
                     editor_current_db,
                     editor_conn_id,
+                    editor_last_used,
                     *read_only,
                 )
                 .await?;
