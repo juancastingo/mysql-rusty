@@ -119,11 +119,20 @@ impl SqlRustyApp {
                         .strong()
                         .color(pal.accent_text),
                 );
-                ui.label(
-                    RichText::new(format!("{} rows • {} ms", res.rows.len(), res.duration_ms))
-                        .small()
-                        .color(pal.muted_text),
-                );
+                let meta_text = if let Some(t) = res.timing {
+                    format!(
+                        "{} rows • {} ms ({})",
+                        res.rows.len(),
+                        res.duration_ms,
+                        t.format_inline()
+                    )
+                } else {
+                    format!("{} rows • {} ms", res.rows.len(), res.duration_ms)
+                };
+                let meta_resp = ui.label(RichText::new(meta_text).small().color(pal.muted_text));
+                if let Some(t) = res.timing {
+                    meta_resp.on_hover_text(t.format_tooltip(res.duration_ms));
+                }
                 let sql_preview: String = res.sql.split_whitespace().collect::<Vec<_>>().join(" ");
                 let short_sql = if sql_preview.chars().count() > 36 {
                     let prefix: String = sql_preview.chars().take(36).collect();

@@ -340,15 +340,20 @@ impl SqlRustyApp {
                 }
 
                 ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "{} rows ({} ms)",
+                let count_text = if let Some(t) = result.timing {
+                    format!(
+                        "{} rows ({} ms · {})",
                         result.rows.len(),
-                        result.duration_ms
-                    ))
-                    .strong()
-                    .color(pal.text_primary),
-                );
+                        result.duration_ms,
+                        t.format_inline()
+                    )
+                } else {
+                    format!("{} rows ({} ms)", result.rows.len(), result.duration_ms)
+                };
+                let count_resp = ui.label(RichText::new(count_text).strong().color(pal.text_primary));
+                if let Some(t) = result.timing {
+                    count_resp.on_hover_text(t.format_tooltip(result.duration_ms));
+                }
 
                 if let (Some(tbl), Some(pk)) = (&result.editable_table, &result.primary_key_column)
                 {

@@ -742,15 +742,22 @@ impl SqlRustyApp {
 
                             if let Some(res) = &tab.last_result {
                                 ui.separator();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} rows • {}ms",
+                                let label = if let Some(t) = res.timing {
+                                    format!(
+                                        "{} rows • {}ms ({})",
                                         res.rows.len(),
-                                        res.duration_ms
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.text_secondary),
+                                        res.duration_ms,
+                                        t.format_inline()
+                                    )
+                                } else {
+                                    format!("{} rows • {}ms", res.rows.len(), res.duration_ms)
+                                };
+                                let resp = ui.label(
+                                    RichText::new(label).size(11.0).color(pal.text_secondary),
                                 );
+                                if let Some(t) = res.timing {
+                                    resp.on_hover_text(t.format_tooltip(res.duration_ms));
+                                }
                             }
                         }
 

@@ -282,6 +282,7 @@ pub fn execute_query(
             affected_rows: 0,
             last_insert_id: None,
             duration_ms,
+            timing: None,
             editable_table,
             primary_key_column,
             truncated,
@@ -304,6 +305,7 @@ pub fn execute_query(
                 None
             },
             duration_ms,
+            timing: None,
             editable_table: None,
             primary_key_column: None,
             truncated: false,

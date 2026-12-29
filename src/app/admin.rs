@@ -559,6 +559,7 @@ impl SqlRustyApp {
                         affected_rows: 0,
                         last_insert_id: None,
                         duration_ms: 0,
+                        timing: None,
                         status_message: String::new(),
                         editable_table: None,
                         primary_key_column: None,
