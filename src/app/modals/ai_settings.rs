@@ -22,13 +22,16 @@ impl SqlRustyApp {
             .id(egui::Id::unique("ai_settings_modal_window"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(500.0)
+            .default_size([520.0, 560.0])
+            .min_height(260.0)
             .show(ctx, |ui| {
+                let scroll_h = (ui.available_height() - 48.0).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("ai_settings_scroll")
-                    .max_height(520.0)
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
                     .show(ui, |ui| {
                         ui.label("Select AI Provider for Inline Autocomplete & SQL Chat:");
                         egui::ComboBox::from_id_salt("ai_provider_combo")

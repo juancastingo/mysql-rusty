@@ -34,15 +34,18 @@ impl SqlRustyApp {
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_width(520.0);
+            .default_size([520.0, 560.0])
+            .min_height(260.0);
         if !self.testing_connection {
             window = window.open(&mut open);
         }
 
         window.show(ctx, |ui| {
+            let scroll_h = (ui.available_height() - 48.0).max(160.0);
             egui::ScrollArea::vertical()
                 .id_salt("conn_modal_form_scroll")
-                .max_height(460.0)
+                .auto_shrink([false, false])
+                .max_height(scroll_h)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(rust_i18n::t!("conn_modal.engine"));
