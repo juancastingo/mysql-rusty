@@ -205,4 +205,18 @@ mod i18n_tests {
             "en.yml and es.yml must have identical keys"
         );
     }
+
+    #[test]
+    fn test_locale_translations_load() {
+        assert_eq!(rust_i18n::t!("sidebar.schema", locale = "en"), "Schema");
+        assert_eq!(rust_i18n::t!("sidebar.schema", locale = "es"), "Esquema");
+        assert_eq!(
+            rust_i18n::t!("toolbar.disconnect", locale = "en"),
+            "Disconnect"
+        );
+        assert_eq!(
+            rust_i18n::t!("toolbar.disconnect", locale = "es"),
+            "Desconectar"
+        );
+    }
 }
