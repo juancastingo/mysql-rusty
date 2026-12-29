@@ -587,7 +587,10 @@ impl SqlRustyApp {
             && to_duplicate.is_none()
             && to_delete.is_none()
             && toggle_fav_id.is_none()
-            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+            && ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            })
         {
             *to_connect = Some(prof.clone());
         }
