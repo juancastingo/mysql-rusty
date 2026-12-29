@@ -7,7 +7,6 @@ description = "Modern native multi-database SQL client (MySQL, MariaDB, PostgreS
 authors = ["juancastingo"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/juancastingo/sql-rusty"
-homepage = "https://github.com/juancastingo/sql-rusty"
 readme = "README.md"
 keywords = ["sql", "mysql", "postgresql", "sqlite", "gui"]
 categories = ["database", "development-tools", "gui"]
