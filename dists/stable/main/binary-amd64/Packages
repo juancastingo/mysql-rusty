@@ -312,10 +312,10 @@ Maintainer: juancastingo
 Installed-Size: 29982
 Depends: libc6 (>= 2.35)
 Filename: pool/main/sql-rusty_0.1.0-1_amd64.deb
-Size: 9811060
-MD5sum: f2772c92ded5b8d92be109c7cacbaf05
-SHA1: cd65f5f3002cbc128d9029f659ec3768c87c21b2
-SHA256: 92a95ae4f72c6a4119f395278f6e14c6efeaae3a97593cb5faea2bed50a57bf0
+Size: 9811672
+MD5sum: 4a8d7fdc32ced5645ac47135c257aefa
+SHA1: 46a994c1afcaa96e892189984ce40d5f1a01a335
+SHA256: 25074423b1389f98cdb73d5d1e07bd30e0f7d70ec9e11fc0eed9e74027d4594f
 Section: database
 Priority: optional
 Homepage: https://github.com/juancastingo/sql-rusty
