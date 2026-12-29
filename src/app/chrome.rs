@@ -1,6 +1,24 @@
 use super::*;
 
 impl SqlRustyApp {
+    pub(crate) fn is_profile_prod_writable(&self, profile_id: &str) -> bool {
+        self.config
+            .connections
+            .iter()
+            .find(|c| c.id == profile_id)
+            .is_some_and(|p| {
+                p.environment == crate::config::Environment::Production && !p.read_only
+            })
+    }
+
+    pub(crate) fn is_active_prod_writable(&self) -> bool {
+        self.active_session.is_some()
+            && self
+                .active_profile_id
+                .as_deref()
+                .is_some_and(|id| self.is_profile_prod_writable(id))
+    }
+
     pub(crate) fn render_open_connections_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
         let bar_h = match self.config.ui.density {
@@ -57,12 +75,26 @@ impl SqlRustyApp {
                             ui.horizontal_centered(|ui| {
                                 for (idx, ws) in self.open_workspaces.iter().enumerate() {
                                     let is_active = self.active_workspace_idx == Some(idx);
-                                    let bg = if is_active {
+                                    let is_ws_prod_rw =
+                                        self.is_profile_prod_writable(&ws.profile_id);
+                                    let danger_border = Color32::from_rgb(220, 38, 38);
+                                    let bg = if is_ws_prod_rw {
+                                        if is_active {
+                                            Color32::from_rgb(127, 29, 29)
+                                        } else {
+                                            pal.danger_bg
+                                        }
+                                    } else if is_active {
                                         pal.tab_active_bg
                                     } else {
                                         pal.tab_inactive_bg
                                     };
-                                    let border = if is_active {
+                                    let border = if is_ws_prod_rw {
+                                        Stroke::new(
+                                            if is_active { 1.5 } else { 1.0 },
+                                            danger_border,
+                                        )
+                                    } else if is_active {
                                         Stroke::new(1.0, pal.border_active)
                                     } else {
                                         Stroke::new(1.0, pal.border_subtle)
@@ -75,20 +107,32 @@ impl SqlRustyApp {
                                         .inner_margin(egui::Margin::symmetric(8, 2))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                let (r, g, b) = ws.env_color;
-                                                ui.label(
-                                                    RichText::new("●")
-                                                        .small()
-                                                        .color(Color32::from_rgb(r, g, b)),
-                                                );
+                                                if is_ws_prod_rw {
+                                                    ui.label(
+                                                        RichText::new("🔥").small().color(
+                                                            Color32::from_rgb(252, 165, 165),
+                                                        ),
+                                                    );
+                                                } else {
+                                                    let (r, g, b) = ws.env_color;
+                                                    ui.label(
+                                                        RichText::new("●")
+                                                            .small()
+                                                            .color(Color32::from_rgb(r, g, b)),
+                                                    );
+                                                }
                                                 let mut label_text = RichText::new(&ws.title)
                                                     .size(12.0)
-                                                    .color(if is_active {
+                                                    .color(if is_ws_prod_rw && is_active {
+                                                        Color32::WHITE
+                                                    } else if is_ws_prod_rw {
+                                                        pal.danger
+                                                    } else if is_active {
                                                         pal.text_primary
                                                     } else {
                                                         pal.text_secondary
                                                     });
-                                                if is_active {
+                                                if is_active || is_ws_prod_rw {
                                                     label_text = label_text.strong();
                                                 }
                                                 let label_resp = ui.add(
@@ -160,7 +204,16 @@ impl SqlRustyApp {
         };
         let is_compact_width = ui.available_width() < 1180.0;
         let is_narrow = ui.available_width() < 980.0;
+        let prod_rw = self.is_active_prod_writable();
+        let toolbar_frame = if prod_rw {
+            egui::Frame::side_top_panel(ui.style())
+                .fill(pal.danger_bg)
+                .stroke(Stroke::new(1.5, Color32::from_rgb(220, 38, 38)))
+        } else {
+            egui::Frame::side_top_panel(ui.style())
+        };
         egui::Panel::top("top_toolbar")
+            .frame(toolbar_frame)
             .exact_size(tb_h)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -205,7 +258,9 @@ impl SqlRustyApp {
                         .map(|c| c.name.as_str())
                         .unwrap_or(select_conn_default.as_ref());
 
-                    let status_dot = if is_connected {
+                    let status_dot = if prod_rw {
+                        RichText::new("🔥").color(pal.danger)
+                    } else if is_connected {
                         RichText::new("●").color(pal.success)
                     } else {
                         RichText::new("○").color(pal.muted_text)
@@ -229,6 +284,24 @@ impl SqlRustyApp {
                                 }
                             }
                         });
+
+                    if prod_rw {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(185, 28, 28))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("🔥 PROD · WRITABLE")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .on_hover_text(
+                                    "Production connection with write access enabled. Double-check every query before running!",
+                                );
+                            });
+                    }
 
                     if is_connected {
                         if ui
@@ -628,27 +701,58 @@ impl SqlRustyApp {
                     });
                 });
             });
+
+        if prod_rw {
+            let banner_frame = egui::Frame::new()
+                .fill(Color32::from_rgb(153, 27, 27))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
+                .inner_margin(egui::Margin::symmetric(8, 2));
+            egui::Panel::top("prod_writable_banner")
+                .frame(banner_frame)
+                .exact_size(24.0)
+                .show(ui, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "🔥  PRODUCTION — WRITE ACCESS ENABLED  •  UPDATE / DELETE / DROP affect live data  🔥",
+                            )
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                        );
+                    });
+                });
+        }
     }
 
     pub(crate) fn render_bottom_status_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
+        let prod_rw = self.is_active_prod_writable();
         let sb_h = match self.config.ui.density {
             crate::config::UiDensity::Compact => 24.0,
             crate::config::UiDensity::Comfortable => 28.0,
             crate::config::UiDensity::Spacious => 32.0,
         };
+        let sb_frame = if prod_rw {
+            egui::Frame::side_top_panel(ui.style())
+                .fill(pal.danger_bg)
+                .stroke(Stroke::new(1.0, Color32::from_rgb(220, 38, 38)))
+        } else {
+            egui::Frame::side_top_panel(ui.style())
+        };
         egui::Panel::bottom("status_bar")
+            .frame(sb_frame)
             .exact_size(sb_h)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let dot_color = if self.connection_lost.is_some() {
+                    let dot_color = if self.connection_lost.is_some() || prod_rw {
                         pal.danger
                     } else if self.active_session.is_some() {
                         pal.success
                     } else {
                         pal.muted_text
                     };
-                    ui.colored_label(dot_color, "●");
+                    ui.colored_label(dot_color, if prod_rw { "🔥" } else { "●" });
 
                     let mut reconnect_now = false;
                     if let Some(err) = self.connection_lost.clone() {
@@ -766,10 +870,26 @@ impl SqlRustyApp {
                             .as_ref()
                             .and_then(|id| self.config.connections.iter().find(|c| &c.id == id))
                         {
-                            let (er, eg, eb) = prof.environment.color_rgb();
-                            let (fg, bg) = pal.env_badge_colors(er, eg, eb);
                             ui.separator();
-                            pal.micro_badge(ui, &prof.environment.label().to_uppercase(), fg, bg);
+                            if prof.environment == crate::config::Environment::Production
+                                && !prof.read_only
+                            {
+                                pal.micro_badge(
+                                    ui,
+                                    "🔥 PROD · WRITABLE",
+                                    Color32::WHITE,
+                                    Color32::from_rgb(185, 28, 28),
+                                );
+                            } else {
+                                let (er, eg, eb) = prof.environment.color_rgb();
+                                let (fg, bg) = pal.env_badge_colors(er, eg, eb);
+                                pal.micro_badge(
+                                    ui,
+                                    &prof.environment.label().to_uppercase(),
+                                    fg,
+                                    bg,
+                                );
+                            }
                         }
 
                         if self.config.ui.vim_mode
