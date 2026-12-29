@@ -284,19 +284,6 @@ impl SqlRustyApp {
             let mut copied_sql_banner = false;
             let is_modal_open = self.is_any_modal_open();
             let is_rebinding = self.rebinding_action.is_some();
-            if !is_modal_open && !is_rebinding {
-                ui.input_mut(|i| {
-                    if keymap.consume(i, crate::shortcuts::Action::ZoomIn)
-                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
-                    {
-                        editor_font_size = (editor_font_size + 1.0).clamp(10.0, 28.0);
-                    } else if keymap.consume(i, crate::shortcuts::Action::ZoomOut) {
-                        editor_font_size = (editor_font_size - 1.0).clamp(10.0, 28.0);
-                    } else if keymap.consume(i, crate::shortcuts::Action::ZoomReset) {
-                        editor_font_size = 14.0;
-                    }
-                });
-            }
             let mut trigger_tx_action: Option<u8> = None;
             let mut editor_anchor_rect: Option<egui::Rect> = None;
             let active_ws_id = self.active_workspace_id();

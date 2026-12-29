@@ -299,11 +299,14 @@ impl SqlRustyApp {
         .collapsible(false)
         .resizable(true)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(460.0)
+        .default_size([480.0, 420.0])
+        .min_height(200.0)
         .show(ctx, |ui| {
+            let scroll_h = (ui.available_height() - 48.0).max(120.0);
             egui::ScrollArea::vertical()
                 .id_salt("routine_call_scroll")
-                .max_height(360.0)
+                .auto_shrink([false, false])
+                .max_height(scroll_h)
                 .show(ui, |ui| {
                     if state.params.is_empty() {
                         ui.label("This procedure takes no parameters.");

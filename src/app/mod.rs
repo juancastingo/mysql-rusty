@@ -629,9 +629,40 @@ impl eframe::App for SqlRustyApp {
             }
         }
 
-        // Global keyboard shortcuts (#27)
+        // Global UI zoom shortcuts (Ctrl++/Ctrl+=/Ctrl+-/Ctrl+0) — scale entire app
         let is_modal_open = self.is_any_modal_open();
         let is_rebinding = self.rebinding_action.is_some();
+        if !is_rebinding {
+            let mut zoom_delta: Option<f32> = None;
+            let mut zoom_reset = false;
+            ui.ctx().input_mut(|i| {
+                if self.keymap.consume(i, crate::shortcuts::Action::ZoomIn)
+                    || i.consume_key(Modifiers::COMMAND, Key::Plus)
+                    || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Equals)
+                    || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Plus)
+                {
+                    zoom_delta = Some(0.1);
+                } else if self.keymap.consume(i, crate::shortcuts::Action::ZoomOut)
+                    || i.consume_key(Modifiers::COMMAND, Key::Minus)
+                {
+                    zoom_delta = Some(-0.1);
+                } else if self.keymap.consume(i, crate::shortcuts::Action::ZoomReset) {
+                    zoom_reset = true;
+                }
+            });
+            if zoom_reset {
+                self.config.ui.ui_scale = 1.0;
+                let _ = self.config.save_preferences();
+                self.status_banner = "UI Zoom: 100%".to_string();
+            } else if let Some(delta) = zoom_delta {
+                let next = ((self.config.ui.ui_scale + delta) * 10.0).round() / 10.0;
+                self.config.ui.ui_scale = next.clamp(0.75, 2.0);
+                let _ = self.config.save_preferences();
+                self.status_banner = format!("UI Zoom: {:.0}%", self.config.ui.ui_scale * 100.0);
+            }
+        }
+
+        // Global keyboard shortcuts (#27)
         if !is_modal_open && !is_rebinding {
             let mut global_run_stmt = false;
             let mut global_run_query = false;
