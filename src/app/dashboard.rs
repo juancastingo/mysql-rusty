@@ -581,10 +581,13 @@ impl SqlRustyApp {
         let hovered = ui.rect_contains_pointer(frame_resp.response.rect);
         ui.ctx().data_mut(|d| d.insert_temp(card_id, hovered));
 
-        if frame_resp
-            .response
-            .interact(egui::Sense::click())
-            .double_clicked()
+        if hovered
+            && to_connect.is_none()
+            && to_edit.is_none()
+            && to_duplicate.is_none()
+            && to_delete.is_none()
+            && toggle_fav_id.is_none()
+            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
         {
             *to_connect = Some(prof.clone());
         }
