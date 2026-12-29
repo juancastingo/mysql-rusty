@@ -1,6 +1,6 @@
 use super::super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_sql_dump_modal(&mut self, ctx: &egui::Context) {
         if !self.show_sql_dump_modal {
             return;
@@ -180,7 +180,7 @@ impl MysqlRustyApp {
             let exp_dialect = session.dialect();
             self.rt.spawn(async move {
                 let mut full_dump = format!(
-                    "-- MySQL-Rusty SQL Dump for {}\n",
+                    "-- SQL-Rusty SQL Dump for {}\n",
                     exp_dialect.quote_ident(&db)
                 );
                 if exp_dialect.supports_use_database() {

@@ -927,7 +927,7 @@ pub async fn request_chat_assistant(
 ) -> Result<ChatMessage> {
     let dialect_name = dialect.display_name();
     let system_prompt = format!(
-        "You are a senior {dialect_name} database engineer built into MySQL-Rusty. \
+        "You are a senior {dialect_name} database engineer built into SQL-Rusty. \
         Always write clean, optimized {dialect_name} SQL queries inside ```sql ... ``` fenced blocks, \
         followed by a concise explanation of indexes, joins, or performance trade-offs in English."
     );

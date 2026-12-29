@@ -1,6 +1,6 @@
 use super::super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_mock_data_modal(&mut self, ctx: &egui::Context) {
         if !self.show_mock_data_modal {
             return;

@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_connection_modal(&mut self, ctx: &egui::Context) {
         if !self.show_connection_modal {
             return;

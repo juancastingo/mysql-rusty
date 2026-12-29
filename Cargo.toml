@@ -1,15 +1,15 @@
 [package]
-name = "mysql-rusty"
+name = "sql-rusty"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Modern native MySQL/MariaDB Workbench alternative in Rust with AI autocomplete & CLI assistant"
+description = "Modern native multi-database SQL client (MySQL, MariaDB, PostgreSQL, SQLite) in Rust with AI autocomplete & CLI assistant"
 authors = ["juancastingo"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/juancastingo/mysql-rusty"
-homepage = "https://github.com/juancastingo/mysql-rusty"
+repository = "https://github.com/juancastingo/sql-rusty"
+homepage = "https://github.com/juancastingo/sql-rusty"
 readme = "README.md"
-keywords = ["mysql", "mariadb", "sql", "database", "gui"]
+keywords = ["sql", "mysql", "postgresql", "sqlite", "gui"]
 categories = ["database", "development-tools", "gui"]
 
 [dependencies]
@@ -71,9 +71,9 @@ section = "database"
 priority = "optional"
 depends = "$auto"
 assets = [
-    ["target/release/mysql-rusty", "usr/bin/", "755"],
-    ["assets/mysql-rusty.desktop", "usr/share/applications/", "644"],
-    ["assets/icon.png", "usr/share/pixmaps/mysql-rusty.png", "644"],
+    ["target/release/sql-rusty", "usr/bin/", "755"],
+    ["assets/sql-rusty.desktop", "usr/share/applications/", "644"],
+    ["assets/icon.png", "usr/share/pixmaps/sql-rusty.png", "644"],
 ]
 
 [profile.release]

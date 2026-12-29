@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_central_workspace(&mut self, ui: &mut egui::Ui) {
         if self.active_session.is_none() {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1868,7 +1868,7 @@ impl MysqlRustyApp {
                 continue;
             };
             let vid = tab.viewport_id();
-            let title = format!("{} — MySQL-Rusty", tab.display_title());
+            let title = format!("{} — SQL-Rusty", tab.display_title());
             let mut redock = false;
             let mut run_now = false;
 
@@ -2010,7 +2010,7 @@ impl MysqlRustyApp {
             ctx.show_viewport_immediate(
                 Self::er_viewport_id(),
                 egui::ViewportBuilder::default()
-                    .with_title("ER Diagram — MySQL-Rusty")
+                    .with_title("ER Diagram — SQL-Rusty")
                     .with_inner_size([1024.0, 720.0]),
                 |ui, _class| {
                     if ui.ctx().input(|i| i.viewport().close_requested()) {

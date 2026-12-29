@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn parse_hex_color(&self, hex: &str) -> Color32 {
         let clean = hex.trim_start_matches('#');
         if clean.len() == 6
@@ -186,7 +186,7 @@ pub(crate) fn configure_theme_visuals(
     });
 }
 
-impl super::MysqlRustyApp {
+impl super::SqlRustyApp {
     pub(crate) fn resolved_egui_theme(&self, ctx: &egui::Context) -> egui::Theme {
         match self.config.ui.theme {
             crate::config::ThemePreference::Dark => egui::Theme::Dark,

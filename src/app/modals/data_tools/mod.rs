@@ -7,7 +7,7 @@ mod mock_data;
 mod schema_diff;
 mod sql_dump;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     fn diff_server_options(&self) -> Vec<(Option<Uuid>, String)> {
         if self.open_workspaces.is_empty() {
             if self.active_session.is_some() {

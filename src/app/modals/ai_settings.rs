@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_ai_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_ai_settings_modal {
             self.ai_settings_backup = None;

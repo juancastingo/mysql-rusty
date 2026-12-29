@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn process_async_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {

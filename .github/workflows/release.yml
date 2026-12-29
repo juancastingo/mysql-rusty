@@ -38,7 +38,7 @@ jobs:
           cargo deb --locked
           mkdir -p dist
           cp target/debian/*.deb dist/
-          tar -czf dist/mysql-rusty-linux-x86_64.tar.gz -C target/release mysql-rusty
+          tar -czf dist/sql-rusty-linux-x86_64.tar.gz -C target/release sql-rusty
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -60,8 +60,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/mysql-rusty.exe dist/mysql-rusty-windows-x86_64.exe
-          Compress-Archive -Path target/release/mysql-rusty.exe -DestinationPath dist/mysql-rusty-windows-x86_64.zip -Force
+          Copy-Item target/release/sql-rusty.exe dist/sql-rusty-windows-x86_64.exe
+          Compress-Archive -Path target/release/sql-rusty.exe -DestinationPath dist/sql-rusty-windows-x86_64.zip -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -81,33 +81,33 @@ jobs:
 
       - name: Package macOS .app and .dmg
         run: |
-          mkdir -p dist "dist/MySQL-Rusty.app/Contents/MacOS" "dist/MySQL-Rusty.app/Contents/Resources"
-          cp target/release/mysql-rusty "dist/MySQL-Rusty.app/Contents/MacOS/mysql-rusty"
-          cp assets/icon.png "dist/MySQL-Rusty.app/Contents/Resources/icon.png"
-          cat << 'EOF' > "dist/MySQL-Rusty.app/Contents/Info.plist"
+          mkdir -p dist "dist/SQL-Rusty.app/Contents/MacOS" "dist/SQL-Rusty.app/Contents/Resources"
+          cp target/release/sql-rusty "dist/SQL-Rusty.app/Contents/MacOS/sql-rusty"
+          cp assets/icon.png "dist/SQL-Rusty.app/Contents/Resources/icon.png"
+          cat << 'EOF' > "dist/SQL-Rusty.app/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
             <key>CFBundleName</key>
-            <string>MySQL-Rusty</string>
+            <string>SQL-Rusty</string>
             <key>CFBundleDisplayName</key>
-            <string>MySQL-Rusty</string>
+            <string>SQL-Rusty</string>
             <key>CFBundleIdentifier</key>
-            <string>com.juancastingo.mysql-rusty</string>
+            <string>com.juancastingo.sql-rusty</string>
             <key>CFBundleVersion</key>
             <string>0.1.0</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleExecutable</key>
-            <string>mysql-rusty</string>
+            <string>sql-rusty</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>
           </plist>
           EOF
-          hdiutil create -volname "MySQL-Rusty" -srcfolder "dist/MySQL-Rusty.app" -ov -format UDZO dist/mysql-rusty-macos-arm64.dmg
-          rm -rf "dist/MySQL-Rusty.app"
+          hdiutil create -volname "SQL-Rusty" -srcfolder "dist/SQL-Rusty.app" -ov -format UDZO dist/sql-rusty-macos-arm64.dmg
+          rm -rf "dist/SQL-Rusty.app"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -207,8 +207,8 @@ jobs:
           gzip -k -f dists/stable/main/binary-amd64/Packages
 
           apt-ftparchive \
-            -o APT::FTPArchive::Release::Origin="mysql-rusty" \
-            -o APT::FTPArchive::Release::Label="mysql-rusty" \
+            -o APT::FTPArchive::Release::Origin="sql-rusty" \
+            -o APT::FTPArchive::Release::Label="sql-rusty" \
             -o APT::FTPArchive::Release::Suite="stable" \
             -o APT::FTPArchive::Release::Codename="stable" \
             -o APT::FTPArchive::Release::Architectures="amd64" \

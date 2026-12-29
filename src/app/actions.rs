@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn save_active_workspace_snapshot(&mut self) {
         let Some(idx) = self.active_workspace_idx else {
             return;

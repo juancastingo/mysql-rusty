@@ -1,6 +1,6 @@
-# Contributing to MySQL-Rusty
+# Contributing to SQL-Rusty
 
-Thanks for your interest in contributing to **MySQL-Rusty**!
+Thanks for your interest in contributing to **SQL-Rusty**!
 
 ## Prerequisites
 

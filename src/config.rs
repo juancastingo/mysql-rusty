@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -592,11 +592,84 @@ impl Default for AppConfig {
     }
 }
 
+pub const APP_DIR_NAME: &str = "sql-rusty";
+pub const LEGACY_APP_DIR_NAME: &str = "mysql-rusty";
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Non-destructively copies user data (`config.json`, history DB + WAL/SHM, and `queries/`)
+/// from `<base_dir>/mysql-rusty` into `<base_dir>/sql-rusty` if the legacy directory exists
+/// and the new directory does not yet exist. Logs are intentionally skipped.
+pub(crate) fn migrate_legacy_config_dir_in(base_dir: &Path) -> bool {
+    let new_dir = base_dir.join(APP_DIR_NAME);
+    let old_dir = base_dir.join(LEGACY_APP_DIR_NAME);
+    if !old_dir.is_dir() || new_dir.exists() {
+        return false;
+    }
+    if fs::create_dir_all(&new_dir).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&new_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    for filename in [
+        "config.json",
+        "history.sqlite3",
+        "history.sqlite3-wal",
+        "history.sqlite3-shm",
+    ] {
+        let src = old_dir.join(filename);
+        if src.is_file() {
+            let dst = new_dir.join(filename);
+            if fs::copy(&src, &dst).is_ok() {
+                #[cfg(unix)]
+                if filename == "config.json" {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+
+    let old_queries = old_dir.join("queries");
+    if old_queries.is_dir() {
+        let _ = copy_dir_recursive(&old_queries, &new_dir.join("queries"));
+    }
+
+    true
+}
+
 impl AppConfig {
     pub fn config_dir() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("mysql-rusty")
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        static MIGRATE_ONCE: std::sync::Once = std::sync::Once::new();
+        MIGRATE_ONCE.call_once(|| {
+            if migrate_legacy_config_dir_in(&base) {
+                tracing::info!(
+                    from = %base.join(LEGACY_APP_DIR_NAME).display(),
+                    to = %base.join(APP_DIR_NAME).display(),
+                    "Migrated legacy config directory"
+                );
+            }
+        });
+        base.join(APP_DIR_NAME)
     }
 
     pub fn config_path() -> PathBuf {
@@ -784,7 +857,8 @@ impl AppConfig {
     }
 }
 
-pub const KEYRING_SERVICE: &str = "mysql-rusty";
+pub const KEYRING_SERVICE: &str = "sql-rusty";
+pub const LEGACY_KEYRING_SERVICE: &str = "mysql-rusty";
 
 pub fn set_secret(key: &str, secret: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, key)?;
@@ -795,6 +869,9 @@ pub fn set_secret(key: &str, secret: &str) -> Result<()> {
                 tracing::debug!(key, error = %err, "Keyring delete_credential failed");
                 return Err(err.into());
             }
+        }
+        if let Ok(legacy) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, key) {
+            let _ = legacy.delete_credential();
         }
     } else if let Err(err) = entry.set_password(secret) {
         tracing::warn!(key, error = %err, "Keyring set_password failed");
@@ -816,18 +893,39 @@ pub fn get_secret(key: &str) -> Option<String> {
             tracing::warn!(key, error = %err, "Keyring Entry::new failed");
         }
     }
+    match keyring::Entry::new(LEGACY_KEYRING_SERVICE, key) {
+        Ok(legacy) => match legacy.get_password() {
+            Ok(pwd) if !pwd.is_empty() => {
+                if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key) {
+                    let _ = entry.set_password(&pwd);
+                }
+                return Some(pwd);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(key, error = %err, "Legacy keyring get_password returned no entry");
+            }
+        },
+        Err(err) => {
+            tracing::warn!(key, error = %err, "Legacy keyring Entry::new failed");
+        }
+    }
     None
 }
 
 pub fn delete_secret(key: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, key)?;
-    match entry.delete_credential() {
+    let res = match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(err) => {
             tracing::warn!(key, error = %err, "Keyring delete_credential failed");
             Err(err.into())
         }
+    };
+    if let Ok(legacy) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, key) {
+        let _ = legacy.delete_credential();
     }
+    res
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -1105,5 +1203,80 @@ mod tests {
             "a & b <c> \"d\" 'e'"
         );
         assert_eq!(unescape_xml("&amp;lt;"), "&lt;");
+    }
+
+    #[test]
+    fn test_migrate_legacy_config_dir_copies_user_data_and_keeps_legacy() {
+        use crate::config::{APP_DIR_NAME, LEGACY_APP_DIR_NAME, migrate_legacy_config_dir_in};
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("sql_rusty_mig_{}", uuid::Uuid::new_v4()));
+        let old_dir = base.join(LEGACY_APP_DIR_NAME);
+        let new_dir = base.join(APP_DIR_NAME);
+
+        fs::create_dir_all(old_dir.join("queries/nested")).unwrap();
+        fs::create_dir_all(old_dir.join("logs")).unwrap();
+        fs::write(old_dir.join("config.json"), r#"{"connections":[]}"#).unwrap();
+        fs::write(old_dir.join("history.sqlite3"), b"hist").unwrap();
+        fs::write(old_dir.join("history.sqlite3-wal"), b"wal").unwrap();
+        fs::write(old_dir.join("history.sqlite3-shm"), b"shm").unwrap();
+        fs::write(old_dir.join("queries/nested/sample.sql"), "SELECT 1;").unwrap();
+        fs::write(old_dir.join("logs/mysql-rusty.log"), "old log").unwrap();
+
+        assert!(migrate_legacy_config_dir_in(&base));
+        assert_eq!(
+            fs::read_to_string(new_dir.join("config.json")).unwrap(),
+            r#"{"connections":[]}"#
+        );
+        assert_eq!(fs::read(new_dir.join("history.sqlite3")).unwrap(), b"hist");
+        assert_eq!(
+            fs::read(new_dir.join("history.sqlite3-wal")).unwrap(),
+            b"wal"
+        );
+        assert_eq!(
+            fs::read(new_dir.join("history.sqlite3-shm")).unwrap(),
+            b"shm"
+        );
+        assert_eq!(
+            fs::read_to_string(new_dir.join("queries/nested/sample.sql")).unwrap(),
+            "SELECT 1;"
+        );
+        assert!(!new_dir.join("logs").exists());
+        assert!(old_dir.join("config.json").is_file());
+        assert!(old_dir.join("logs/mysql-rusty.log").is_file());
+
+        fs::write(new_dir.join("config.json"), r#"{"modified":true}"#).unwrap();
+        assert!(!migrate_legacy_config_dir_in(&base));
+        assert_eq!(
+            fs::read_to_string(new_dir.join("config.json")).unwrap(),
+            r#"{"modified":true}"#
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_migrate_legacy_config_dir_noop_when_missing_or_existing() {
+        use crate::config::{APP_DIR_NAME, LEGACY_APP_DIR_NAME, migrate_legacy_config_dir_in};
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("sql_rusty_noop_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        assert!(!migrate_legacy_config_dir_in(&base));
+
+        let old_dir = base.join(LEGACY_APP_DIR_NAME);
+        let new_dir = base.join(APP_DIR_NAME);
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(old_dir.join("config.json"), r#"{"old":true}"#).unwrap();
+        fs::write(new_dir.join("config.json"), r#"{"new":true}"#).unwrap();
+
+        assert!(!migrate_legacy_config_dir_in(&base));
+        assert_eq!(
+            fs::read_to_string(new_dir.join("config.json")).unwrap(),
+            r#"{"new":true}"#
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

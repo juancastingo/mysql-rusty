@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_results_grid(&mut self, ui: &mut Ui) {
         let pal = self.effective_palette(ui.ctx());
         let grid_density = self.config.ui.density;

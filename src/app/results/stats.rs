@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn er_viewport_id() -> egui::ViewportId {
         egui::ViewportId::from_hash_of("er_diagram_viewport")
     }

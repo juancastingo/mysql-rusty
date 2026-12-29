@@ -8,7 +8,7 @@ pub enum ServerAdminSubtab {
     UsersAndPrivileges,
 }
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub fn fetch_server_variables(&mut self) {
         let Some(session) = self.active_session.clone() else {
             return;

@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_open_connections_bar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
         let bar_h = match self.config.ui.density {
@@ -180,7 +180,7 @@ impl MysqlRustyApp {
                     // Brand Logo
                     if !is_narrow {
                         ui.label(
-                            RichText::new("MySQL-Rusty")
+                            RichText::new("SQL-Rusty")
                                 .size(15.0)
                                 .color(pal.accent_text)
                                 .strong(),

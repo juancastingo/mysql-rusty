@@ -78,10 +78,10 @@ jobs:
 
       - name: Run integration tests
         env:
-          MYSQL_RUSTY_IT_HOST: 127.0.0.1
-          MYSQL_RUSTY_IT_PORT: "3306"
-          MYSQL_RUSTY_IT_USER: root
-          MYSQL_RUSTY_IT_PASSWORD: root
+          SQL_RUSTY_IT_HOST: 127.0.0.1
+          SQL_RUSTY_IT_PORT: "3306"
+          SQL_RUSTY_IT_USER: root
+          SQL_RUSTY_IT_PASSWORD: root
         run: cargo test --locked db_integration_tests -- --test-threads=1
 
   integration-postgres:
@@ -114,5 +114,5 @@ jobs:
 
       - name: Run PostgreSQL integration tests
         env:
-          MYSQL_RUSTY_IT_PG_URL: postgres://postgres:root@127.0.0.1:5432/postgres
+          SQL_RUSTY_IT_PG_URL: postgres://postgres:root@127.0.0.1:5432/postgres
         run: cargo test --locked pg_db::tests -- --test-threads=1

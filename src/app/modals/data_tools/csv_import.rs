@@ -1,6 +1,6 @@
 use super::super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_csv_import_modal(&mut self, ctx: &egui::Context) {
         let pal = self.effective_palette(ctx);
         let Some(wizard) = &mut self.csv_wizard else {

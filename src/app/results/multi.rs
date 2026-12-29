@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_multi_results_split_view(
         ui: &mut Ui,
         tab: &mut QueryTab,

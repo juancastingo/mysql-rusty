@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn trigger_inline_ai_completion(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active_tab_idx) else {
             return;

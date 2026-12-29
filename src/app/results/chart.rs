@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn draw_results_chart(
         ui: &mut Ui,
         tab: &mut QueryTab,

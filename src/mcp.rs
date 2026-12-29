@@ -56,7 +56,7 @@ pub fn parse_mcp_args(args: &[String]) -> Result<McpConfig> {
         let arg = args[i].as_str();
         if arg == "--help" || arg == "-h" {
             return Err(anyhow!(
-                "Usage: mysql-rusty mcp --profile <name|id> [--database <db>] [--max-rows <n>] [--allow-writes]"
+                "Usage: sql-rusty mcp --profile <name|id> [--database <db>] [--max-rows <n>] [--allow-writes]"
             ));
         } else if arg == "--profile" {
             i += 1;
@@ -479,7 +479,7 @@ async fn process_jsonrpc_line(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": {} },
                 "serverInfo": {
-                    "name": "mysql-rusty-mcp",
+                    "name": "sql-rusty-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             })),
@@ -691,6 +691,7 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0]["id"], 1);
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], "sql-rusty-mcp");
         assert_eq!(lines[1]["id"], 2);
         assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
         assert_eq!(lines[2]["id"], 3);

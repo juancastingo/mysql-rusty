@@ -1,6 +1,6 @@
 use super::super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_backup_modal(&mut self, ctx: &egui::Context) {
         let Some(state) = self.backup_modal.as_mut() else {
             return;

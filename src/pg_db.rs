@@ -881,7 +881,9 @@ mod tests {
 
     #[tokio::test]
     async fn it_postgres_connect_and_query_if_env_set() {
-        let Ok(url) = std::env::var("MYSQL_RUSTY_IT_PG_URL") else {
+        let Ok(url) = std::env::var("SQL_RUSTY_IT_PG_URL")
+            .or_else(|_| std::env::var("MYSQL_RUSTY_IT_PG_URL"))
+        else {
             return;
         };
         let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
