@@ -131,6 +131,7 @@ pub fn sample_result() -> QueryResult {
         affected_rows: 0,
         last_insert_id: None,
         duration_ms: 5,
+        timing: None,
         editable_table: Some("users".to_string()),
         primary_key_column: Some("id".to_string()),
         status_message: "3 rows returned in 5 ms".to_string(),

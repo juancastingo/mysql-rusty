@@ -361,6 +361,41 @@ pub fn next_result_id() -> u64 {
     NEXT_RESULT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryTiming {
+    pub connect_ms: u64,
+    pub use_db_ms: u64,
+    pub exec_ms: u64,
+    pub fetch_ms: u64,
+}
+
+impl QueryTiming {
+    pub fn format_inline(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if self.connect_ms > 0 {
+            parts.push(format!("conn {}ms", self.connect_ms));
+        }
+        if self.use_db_ms > 0 {
+            parts.push(format!("use {}ms", self.use_db_ms));
+        }
+        parts.push(format!("{}ms / {}ms", self.exec_ms, self.fetch_ms));
+        parts.join(" · ")
+    }
+
+    pub fn format_tooltip(&self, total_ms: u64) -> String {
+        format!(
+            "Total: {} ms\nDuration / Fetch: {} ms / {} ms\n• Connection/lock: {} ms\n• USE database: {} ms\n• Duration (execute / TTFB): {} ms\n• Fetch (stream & parse): {} ms",
+            total_ms,
+            self.exec_ms,
+            self.fetch_ms,
+            self.connect_ms,
+            self.use_db_ms,
+            self.exec_ms,
+            self.fetch_ms
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryResult {
     pub result_id: u64,
@@ -371,6 +406,7 @@ pub struct QueryResult {
     pub affected_rows: u64,
     pub last_insert_id: Option<u64>,
     pub duration_ms: u64,
+    pub timing: Option<QueryTiming>,
     pub editable_table: Option<String>,
     pub primary_key_column: Option<String>,
     pub status_message: String,
@@ -1235,11 +1271,13 @@ impl ActiveSession {
                     *read_only,
                 )
                 .await?;
+                let connect_ms = start.elapsed().as_millis() as u64;
                 // Take ownership so task abort/cancellation drops a mid-stream socket instead of reusing it.
                 let mut conn = guard.take().expect("editor_conn initialized");
                 let conn_id_saved = u64::from(conn.id());
                 editor_conn_id.store(0, std::sync::atomic::Ordering::Relaxed);
 
+                let mut use_db_ms: u64 = 0;
                 let db_trimmed = database.trim();
                 if !db_trimmed.is_empty() {
                     let needs_use = {
@@ -1247,6 +1285,7 @@ impl ActiveSession {
                         cur.as_deref() != Some(db_trimmed)
                     };
                     if needs_use {
+                        let t_use = Instant::now();
                         let use_stmt = format!(
                             "USE {}",
                             crate::dialect::Dialect::MySql.quote_ident(db_trimmed)
@@ -1262,9 +1301,11 @@ impl ActiveSession {
                             return Err(err.into());
                         }
                         *editor_current_db.lock().await = Some(db_trimmed.to_string());
+                        use_db_ms = t_use.elapsed().as_millis() as u64;
                     }
                 }
 
+                let t_exec = Instant::now();
                 let mut result = match conn.query_iter(trimmed).await {
                     Ok(res) => res,
                     Err(err) => {
@@ -1279,6 +1320,8 @@ impl ActiveSession {
                         return Err(err.into());
                     }
                 };
+                let t_after_exec = Instant::now();
+                let exec_ms = t_after_exec.duration_since(t_exec).as_millis() as u64;
                 if trimmed
                     .get(..4)
                     .is_some_and(|p| p.eq_ignore_ascii_case("USE "))
@@ -1332,9 +1375,20 @@ impl ActiveSession {
                 *guard = Some(conn);
 
                 let duration_ms = start.elapsed().as_millis() as u64;
+                let fetch_ms = t_after_exec.elapsed().as_millis() as u64;
+                let timing = QueryTiming {
+                    connect_ms,
+                    use_db_ms,
+                    exec_ms,
+                    fetch_ms,
+                };
                 tracing::info!(
                     database,
                     duration_ms,
+                    connect_ms,
+                    use_db_ms,
+                    exec_ms,
+                    fetch_ms,
                     row_count = rows.len(),
                     affected_rows = affected,
                     truncated,
@@ -1368,6 +1422,7 @@ impl ActiveSession {
                     affected_rows: affected,
                     last_insert_id: last_id,
                     duration_ms,
+                    timing: Some(timing),
                     editable_table,
                     primary_key_column,
                     status_message,
@@ -1755,6 +1810,7 @@ impl ActiveSession {
                     affected_rows: 0,
                     last_insert_id: None,
                     duration_ms: 1,
+                    timing: None,
                     editable_table: None,
                     primary_key_column: None,
                     status_message: "3 processes active (Sandbox)".to_string(),
@@ -1793,6 +1849,7 @@ impl ActiveSession {
                     affected_rows: 0,
                     last_insert_id: None,
                     duration_ms,
+                    timing: None,
                     editable_table: None,
                     primary_key_column: None,
                     status_message: format!("Process list retrieved in {duration_ms} ms"),
@@ -2117,6 +2174,7 @@ impl ActiveSession {
                 affected_rows: 0,
                 last_insert_id: None,
                 duration_ms: 2,
+                timing: None,
                 status_message: "1 slow query digest (demo)".into(),
                 editable_table: None,
                 primary_key_column: None,
@@ -2191,6 +2249,7 @@ impl ActiveSession {
                     affected_rows: 0,
                     last_insert_id: None,
                     duration_ms,
+                    timing: None,
                     editable_table: None,
                     primary_key_column: None,
                     truncated: false,

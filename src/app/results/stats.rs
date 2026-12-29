@@ -225,6 +225,16 @@ impl SqlRustyApp {
                             );
                             ui.end_row();
 
+                            if let Some(t) = res.timing {
+                                ui.label(RichText::new("Duration / Fetch").color(pal.muted_text));
+                                ui.label(
+                                    RichText::new(format!("{} ms / {} ms", t.exec_ms, t.fetch_ms))
+                                        .small()
+                                        .color(pal.text_secondary),
+                                );
+                                ui.end_row();
+                            }
+
                             ui.label(RichText::new("Rows Returned").color(pal.muted_text));
                             ui.label(
                                 RichText::new(res.rows.len().to_string())
