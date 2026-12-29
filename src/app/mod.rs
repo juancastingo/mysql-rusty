@@ -56,7 +56,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
-pub struct MysqlRustyApp {
+pub struct SqlRustyApp {
     rt: Arc<Runtime>,
     tx: EventSender,
     rx: UnboundedReceiver<AsyncEvent>,
@@ -304,7 +304,7 @@ pub struct MysqlRustyApp {
     er_undocked: bool,
 }
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>) -> Self {
         configure_fonts(&cc.egui_ctx);
         let (raw_tx, rx) = unbounded_channel();
@@ -396,7 +396,7 @@ impl MysqlRustyApp {
             is_server_admin_loading: false,
             chat_messages: vec![ChatMessage {
                 role: "assistant".to_string(),
-                content: "Welcome to **MySQL-Rusty**!\n\nSelect a server connection from the central dashboard or the 'Servers' sidebar tab to begin.".to_string(),
+                content: "Welcome to **SQL-Rusty**!\n\nSelect a server connection from the central dashboard or the 'Servers' sidebar tab to begin.".to_string(),
                 extracted_sql: None,
             }],
             chat_input: String::new(),
@@ -559,7 +559,7 @@ impl MysqlRustyApp {
     }
 }
 
-impl eframe::App for MysqlRustyApp {
+impl eframe::App for SqlRustyApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.tour.anchor_rects = [None; 5];
         self.apply_ui_theme_and_scale(ui.ctx());
@@ -851,7 +851,7 @@ impl eframe::App for MysqlRustyApp {
     }
 }
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn active_workspace_id(&self) -> Option<Uuid> {
         self.active_workspace_idx
             .and_then(|idx| self.open_workspaces.get(idx))

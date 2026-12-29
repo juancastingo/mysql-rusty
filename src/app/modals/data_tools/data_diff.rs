@@ -1,6 +1,6 @@
 use super::super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_data_diff_modal(&mut self, ctx: &egui::Context) {
         if !self.show_data_diff_modal {
             return;

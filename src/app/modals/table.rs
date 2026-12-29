@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_table_designer_modal(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.table_designer_draft.take() else {
             return;

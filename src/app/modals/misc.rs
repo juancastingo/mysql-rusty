@@ -1,6 +1,6 @@
 use super::super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_safety_modal(&mut self, ctx: &egui::Context) {
         if !self.show_safety_modal {
             return;
@@ -877,9 +877,9 @@ impl MysqlRustyApp {
             let mut skip = false;
             egui::Modal::new(egui::Id::unique("welcome_onboarding_modal")).show(ctx, |ui| {
                 ui.set_max_width(460.0);
-                ui.heading("Welcome to MySQL-Rusty!");
+                ui.heading("Welcome to SQL-Rusty!");
                 ui.add_space(6.0);
-                ui.label("MySQL-Rusty is a native Rust SQL client with built-in AI assistance, ER diagrams, schema/data diff, and multi-database support (MySQL, PostgreSQL, SQLite).");
+                ui.label("SQL-Rusty is a native Rust SQL client with built-in AI assistance, ER diagrams, schema/data diff, and multi-database support (MySQL, MariaDB, PostgreSQL, SQLite).");
                 ui.add_space(8.0);
                 ui.label("Take a quick 5-step guided tour using the offline Demo Sandbox, or jump straight into your workspace.");
                 ui.add_space(12.0);

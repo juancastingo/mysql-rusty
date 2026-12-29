@@ -1,6 +1,6 @@
 use super::*;
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_connections_dashboard(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
         let mut to_connect = None;

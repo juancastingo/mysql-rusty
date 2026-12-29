@@ -46,7 +46,7 @@ fn format_sidebar_ddl_sql(
     }
 }
 
-impl MysqlRustyApp {
+impl SqlRustyApp {
     pub(crate) fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
         let pal = self.effective_palette(ui.ctx());
         egui::Panel::left("left_sidebar")

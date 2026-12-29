@@ -2729,44 +2729,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mysql-rusty"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "csv",
- "deadpool-postgres",
- "dirs",
- "eframe",
- "egui",
- "egui_extras",
- "egui_plot",
- "insta",
- "keyring",
- "mysql_async",
- "regex",
- "reqwest",
- "resvg",
- "rfd",
- "rusqlite",
- "rust-i18n",
- "rustls",
- "serde",
- "serde_json",
- "sqlformat",
- "sys-locale",
- "tiny-skia",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "uuid",
- "webpki-roots",
-]
-
-[[package]]
 name = "mysql_async"
 version = "0.37.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4655,6 +4617,44 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sql-rusty"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "csv",
+ "deadpool-postgres",
+ "dirs",
+ "eframe",
+ "egui",
+ "egui_extras",
+ "egui_plot",
+ "insta",
+ "keyring",
+ "mysql_async",
+ "regex",
+ "reqwest",
+ "resvg",
+ "rfd",
+ "rusqlite",
+ "rust-i18n",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sqlformat",
+ "sys-locale",
+ "tiny-skia",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

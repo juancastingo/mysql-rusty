@@ -60,7 +60,7 @@ pub enum BackupProgress {
 
 pub fn format_backup_header(version: &str, database: &str, timestamp: &str) -> String {
     format!(
-        "-- mysql-rusty dump v1 | server {version} | database `{database}` | {timestamp}\n\
+        "-- sql-rusty dump v1 | server {version} | database `{database}` | {timestamp}\n\
          SET NAMES utf8mb4;\n\
          SET FOREIGN_KEY_CHECKS=0;\n\
          SET UNIQUE_CHECKS=0;\n\
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn test_backup_header_footer_and_sql_literal() {
         let hdr = format_backup_header("8.4.0", "shop", "2026-01-01T00:00:00Z");
-        assert!(hdr.contains("-- mysql-rusty dump v1 | server 8.4.0 | database `shop`"));
+        assert!(hdr.contains("-- sql-rusty dump v1 | server 8.4.0 | database `shop`"));
         assert!(hdr.contains("SET FOREIGN_KEY_CHECKS=0;"));
         let ftr = format_backup_footer();
         assert!(ftr.contains("SET FOREIGN_KEY_CHECKS=1;"));

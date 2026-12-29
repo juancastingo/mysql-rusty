@@ -50,7 +50,7 @@ pub fn apply_locale(pref: &str) {
     rust_i18n::set_locale(resolve_locale(pref));
 }
 
-use app::MysqlRustyApp;
+use app::SqlRustyApp;
 use config::AppConfig;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -82,10 +82,11 @@ fn init_logging() -> tracing_appender::non_blocking::WorkerGuard {
     let logs_dir = AppConfig::logs_dir();
     cleanup_old_logs(&logs_dir, 7);
 
-    let file_appender = tracing_appender::rolling::daily(&logs_dir, "mysql-rusty.log");
+    let file_appender = tracing_appender::rolling::daily(&logs_dir, "sql-rusty.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
-    let env_filter = EnvFilter::try_from_env("MYSQL_RUSTY_LOG")
+    let env_filter = EnvFilter::try_from_env("SQL_RUSTY_LOG")
+        .or_else(|_| EnvFilter::try_from_env("MYSQL_RUSTY_LOG"))
         .unwrap_or_else(|_| EnvFilter::new("info,mysql_async=warn"));
 
     let file_layer = tracing_subscriber::fmt::layer()
@@ -135,14 +136,14 @@ fn main() -> eframe::Result<()> {
     let _log_guard = init_logging();
 
     let rt = Arc::new(
-        Runtime::new().expect("Failed to initialize asynchronous Tokio runtime for MySQL-Rusty"),
+        Runtime::new().expect("Failed to initialize asynchronous Tokio runtime for SQL-Rusty"),
     );
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MySQL-Rusty — Native Rust SQL Client & AI Copilot")
+        .with_title("SQL-Rusty — Native Rust SQL Client & AI Copilot")
         .with_inner_size([1420.0, 860.0])
         .with_min_inner_size([960.0, 620.0])
-        .with_app_id("mysql-rusty");
+        .with_app_id("sql-rusty");
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(Arc::new(icon));
@@ -154,9 +155,9 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "mysql-rusty",
+        "sql-rusty",
         native_options,
-        Box::new(move |cc| Ok(Box::new(MysqlRustyApp::new(cc, rt.clone())))),
+        Box::new(move |cc| Ok(Box::new(SqlRustyApp::new(cc, rt.clone())))),
     )
 }
 

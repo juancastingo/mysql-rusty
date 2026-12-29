@@ -1,9 +1,9 @@
 [Desktop Entry]
-Name=MySQL-Rusty
+Name=SQL-Rusty
 Comment=Modern native MySQL/MariaDB/PostgreSQL/SQLite client with AI autocomplete & CLI assistant
-Exec=mysql-rusty
-Icon=mysql-rusty
+Exec=sql-rusty
+Icon=sql-rusty
 Terminal=false
 Type=Application
 Categories=Development;Database;
-StartupWMClass=mysql-rusty
+StartupWMClass=sql-rusty

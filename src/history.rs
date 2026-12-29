@@ -199,7 +199,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_db_path() -> PathBuf {
-        std::env::temp_dir().join(format!("mysql_rusty_hist_{}.sqlite3", uuid::Uuid::new_v4()))
+        std::env::temp_dir().join(format!("sql_rusty_hist_{}.sqlite3", uuid::Uuid::new_v4()))
     }
 
     fn rec(

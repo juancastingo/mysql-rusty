@@ -1497,7 +1497,7 @@ fn execute_demo_query_inner(
         let (col_name, val) = match expr.to_lowercase().as_str() {
             "version()" | "@@version" => (
                 "VERSION()",
-                CellValue::Text("8.0.36-MySQL-Rusty-Sandbox".into()),
+                CellValue::Text("8.0.36-SQL-Rusty-Sandbox".into()),
             ),
             "now()" | "current_timestamp()" => (
                 "NOW()",

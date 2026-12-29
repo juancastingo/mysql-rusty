@@ -4,16 +4,23 @@ use std::time::Instant;
 use uuid::Uuid;
 
 fn test_profile() -> Option<ConnectionProfile> {
-    let host = std::env::var("MYSQL_RUSTY_IT_HOST").ok()?;
+    let host = std::env::var("SQL_RUSTY_IT_HOST")
+        .or_else(|_| std::env::var("MYSQL_RUSTY_IT_HOST"))
+        .ok()?;
     if host.trim().is_empty() {
         return None;
     }
-    let port = std::env::var("MYSQL_RUSTY_IT_PORT")
+    let port = std::env::var("SQL_RUSTY_IT_PORT")
+        .or_else(|_| std::env::var("MYSQL_RUSTY_IT_PORT"))
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(3306);
-    let user = std::env::var("MYSQL_RUSTY_IT_USER").unwrap_or_else(|_| "root".to_string());
-    let password = std::env::var("MYSQL_RUSTY_IT_PASSWORD").unwrap_or_default();
+    let user = std::env::var("SQL_RUSTY_IT_USER")
+        .or_else(|_| std::env::var("MYSQL_RUSTY_IT_USER"))
+        .unwrap_or_else(|_| "root".to_string());
+    let password = std::env::var("SQL_RUSTY_IT_PASSWORD")
+        .or_else(|_| std::env::var("MYSQL_RUSTY_IT_PASSWORD"))
+        .unwrap_or_default();
 
     Some(ConnectionProfile {
         host,
@@ -30,7 +37,7 @@ macro_rules! require_db {
         match test_profile() {
             Some(p) => p,
             None => {
-                eprintln!("skipping: MYSQL_RUSTY_IT_HOST not set");
+                eprintln!("skipping: SQL_RUSTY_IT_HOST not set");
                 return;
             }
         }

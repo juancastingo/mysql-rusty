@@ -1,10 +1,10 @@
-# 🦀 MySQL-Rusty
+# 🦀 SQL-Rusty
 
-![CI](https://github.com/juancastingo/mysql-rusty/actions/workflows/ci.yml/badge.svg)
-[![Latest Release](https://img.shields.io/badge/download-latest%20release-2ea44f?logo=github)](https://github.com/juancastingo/mysql-rusty/releases/tag/latest)
+![CI](https://github.com/juancastingo/sql-rusty/actions/workflows/ci.yml/badge.svg)
+[![Latest Release](https://img.shields.io/badge/download-latest%20release-2ea44f?logo=github)](https://github.com/juancastingo/sql-rusty/releases/tag/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE-MIT)
 
-A modern, fast, **100% native Rust** desktop alternative to MySQL Workbench for Linux (Ubuntu X11/Wayland), featuring **schema-aware AI inline autocomplete** and **multi-provider AI / CLI Copilot integration** (`Ollama`, `OpenAI/Compatible`, `Anthropic`, `Gemini`, and local CLI tools like `agy` or `llm`).
+A modern, fast, **100% native Rust** multi-database desktop SQL client (**MySQL, MariaDB, PostgreSQL, and SQLite**) for Linux (Ubuntu X11/Wayland), Windows, and macOS, featuring **schema-aware AI inline autocomplete** and **multi-provider AI / CLI Copilot integration** (`Ollama`, `OpenAI/Compatible`, `Anthropic`, `Gemini`, and local CLI tools like `agy` or `llm`).
 
 ---
 
@@ -78,22 +78,22 @@ A modern, fast, **100% native Rust** desktop alternative to MySQL Workbench for 
 
 ## 📦 Download Pre-built Binaries
 
-Every push to `main` automatically builds and publishes ready-to-run installers on the [**Latest Release (`latest`)**](https://github.com/juancastingo/mysql-rusty/releases/tag/latest):
+Every push to `main` automatically builds and publishes ready-to-run installers on the [**Latest Release (`latest`)**](https://github.com/juancastingo/sql-rusty/releases/tag/latest):
 
 | Platform | Package | Install / Run |
 | :--- | :--- | :--- |
-| **Linux (Ubuntu / Debian)** | `.deb` / `.tar.gz` | `sudo apt install ./mysql-rusty_*.deb` |
-| **Windows (x86_64)** | `.exe` / `.zip` | Download and run `mysql-rusty-windows-x86_64.exe` |
-| **macOS (Apple Silicon)** | `.dmg` | Open `mysql-rusty-macos-arm64.dmg` and drag `MySQL-Rusty.app` to Applications |
+| **Linux (Ubuntu / Debian)** | `.deb` / `.tar.gz` | `sudo apt install ./sql-rusty_*.deb` |
+| **Windows (x86_64)** | `.exe` / `.zip` | Download and run `sql-rusty-windows-x86_64.exe` |
+| **macOS (Apple Silicon)** | `.dmg` | Open `sql-rusty-macos-arm64.dmg` and drag `SQL-Rusty.app` to Applications |
 
 ### Install via APT Repository (Ubuntu / Debian)
 Once the APT repository is published on GitHub Pages, you can install and receive updates directly with `apt`:
 
 ```bash
-curl -fsSL https://juancastingo.github.io/mysql-rusty/KEY.gpg | sudo gpg --dearmor -o /usr/share/keyrings/mysql-rusty.gpg
-echo "deb [signed-by=/usr/share/keyrings/mysql-rusty.gpg] https://juancastingo.github.io/mysql-rusty stable main" | sudo tee /etc/apt/sources.list.d/mysql-rusty.list
+curl -fsSL https://juancastingo.github.io/sql-rusty/KEY.gpg | sudo gpg --dearmor -o /usr/share/keyrings/sql-rusty.gpg
+echo "deb [signed-by=/usr/share/keyrings/sql-rusty.gpg] https://juancastingo.github.io/sql-rusty stable main" | sudo tee /etc/apt/sources.list.d/sql-rusty.list
 sudo apt update
-sudo apt install mysql-rusty
+sudo apt install sql-rusty
 ```
 
 ---
@@ -116,7 +116,7 @@ cargo run --release
 ### Install Globally or User-Wide
 You can install the compiled binary directly into your user path:
 
-**Option A: Cargo Install (installs to `~/.cargo/bin/mysql-rusty`)**
+**Option A: Cargo Install (installs to `~/.cargo/bin/sql-rusty`)**
 ```bash
 cargo install --path .
 ```
@@ -128,27 +128,27 @@ cargo build --release
 
 # Install for current user:
 mkdir -p ~/.local/bin
-cp target/release/mysql-rusty ~/.local/bin/
+cp target/release/sql-rusty ~/.local/bin/
 
 # Or system-wide (requires sudo):
-sudo cp target/release/mysql-rusty /usr/local/bin/
+sudo cp target/release/sql-rusty /usr/local/bin/
 ```
 
 ### Desktop Shortcut (Ubuntu Application Launcher)
-To add MySQL-Rusty to your desktop application menu with its application icon (using [`packaging/linux/mysql-rusty.desktop`](./packaging/linux/mysql-rusty.desktop)):
+To add SQL-Rusty to your desktop application menu with its application icon (using [`packaging/linux/sql-rusty.desktop`](./packaging/linux/sql-rusty.desktop)):
 ```bash
 mkdir -p ~/.local/share/icons/hicolor/256x256/apps
-cp assets/icon.png ~/.local/share/icons/hicolor/256x256/apps/mysql-rusty.png
+cp assets/icon.png ~/.local/share/icons/hicolor/256x256/apps/sql-rusty.png
 
 mkdir -p ~/.local/share/applications
-cp packaging/linux/mysql-rusty.desktop ~/.local/share/applications/mysql-rusty.desktop
+cp packaging/linux/sql-rusty.desktop ~/.local/share/applications/sql-rusty.desktop
 ```
 
 ### Use with AI agents (MCP)
-`mysql-rusty` can run as a headless [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server over `stdio` so Claude Desktop, Cursor, or other MCP clients can inspect schemas and run read-only queries against any saved connection profile (or the built-in `demo` sandbox):
+`sql-rusty` can run as a headless [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server over `stdio` so Claude Desktop, Cursor, or other MCP clients can inspect schemas and run read-only queries against any saved connection profile (or the built-in `demo` sandbox):
 
 ```bash
-mysql-rusty mcp --profile "Local Dev" --max-rows 200
+sql-rusty mcp --profile "Local Dev" --max-rows 200
 ```
 
 Options:
@@ -161,8 +161,8 @@ Example Claude Desktop / Cursor MCP config:
 ```json
 {
   "mcpServers": {
-    "mysql-rusty": {
-      "command": "mysql-rusty",
+    "sql-rusty": {
+      "command": "sql-rusty",
       "args": ["mcp", "--profile", "Local Dev"]
     }
   }
@@ -177,16 +177,18 @@ cargo test
 ### Run Integration Tests (MySQL 8 / MariaDB)
 ```bash
 docker run -d -p 3306:3306 -e MYSQL_ROOT_PASSWORD=root mysql:8.4
-MYSQL_RUSTY_IT_HOST=127.0.0.1 MYSQL_RUSTY_IT_USER=root MYSQL_RUSTY_IT_PASSWORD=root \
+SQL_RUSTY_IT_HOST=127.0.0.1 SQL_RUSTY_IT_USER=root SQL_RUSTY_IT_PASSWORD=root \
   cargo test db_integration_tests -- --test-threads=1
 ```
 
 ### Reporting Bugs & Logs
-Daily rotating logs are written to `~/.config/mysql-rusty/logs/mysql-rusty.log.YYYY-MM-DD` (or your OS config directory). You can open this folder from the Command Palette (`Ctrl+K` → **Open logs folder**).
+Daily rotating logs are written to `~/.config/sql-rusty/logs/sql-rusty.log.YYYY-MM-DD` (or your OS config directory). You can open this folder from the Command Palette (`Ctrl+K` → **Open logs folder**).
 To capture verbose SQL/AI diagnostic logs:
 ```bash
-MYSQL_RUSTY_LOG=debug cargo run
+SQL_RUSTY_LOG=debug cargo run
 ```
+
+> **Migrating from MySQL-Rusty:** On first launch, if `~/.config/sql-rusty` does not yet exist and `~/.config/mysql-rusty` is present, user data (`config.json`, `history.sqlite3`, and `queries/`) is non-destructively copied over (logs are skipped and the legacy directory is kept intact). Stored credentials under the legacy `"mysql-rusty"` OS keyring service are transparently read and migrated forward to `"sql-rusty"`, and `MYSQL_RUSTY_*` environment variables remain accepted as fallbacks for `SQL_RUSTY_*`.
 
 ### Translations
 UI strings are localized via `rust-i18n` in [`locales/en.yml`](./locales/en.yml) and [`locales/es.yml`](./locales/es.yml). You can switch between **Follow System**, **English**, and **Español** under **AI & App Settings → Appearance → Language**. To add a new language, copy `locales/en.yml` to `locales/<lang>.yml`, translate the values, and register the locale in Settings.

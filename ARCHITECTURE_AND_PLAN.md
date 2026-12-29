@@ -1,12 +1,12 @@
-# MySQL-Rusty — Architecture & Step-by-Step Implementation Plan
+# SQL-Rusty — Architecture & Step-by-Step Implementation Plan
 
-> **Target Audience:** AI coding agents (including smaller/faster models) and developers continuing implementation of **MySQL-Rusty**, a modern 100% native Rust alternative to MySQL Workbench for Ubuntu Linux with deep AI autocomplete and CLI assistant integration.
+> **Target Audience:** AI coding agents (including smaller/faster models) and developers continuing implementation of **SQL-Rusty**, a modern 100% native Rust multi-database SQL client (MySQL, MariaDB, PostgreSQL, SQLite; originally an alternative to MySQL Workbench) for Ubuntu Linux with deep AI autocomplete and CLI assistant integration.
 
 ---
 
 ## 1. System Overview & Current Baseline
 
-**MySQL-Rusty** is a native Linux desktop GUI application written in Rust (`edition = "2024"`) using:
+**SQL-Rusty** is a native Linux desktop GUI application written in Rust (`edition = "2024"`) using:
 - **GUI Framework:** `eframe` / `egui` (`0.37`) + `egui_extras` (`TableBuilder` for high-density virtualized result grids) with the `glow` (OpenGL) backend on X11 and Wayland. No WebView or browser runtime is used.
 - **Database Engine:** `mysql_async` (`0.37`) over `tokio` (`1.43`) with Rustls TLS support and OpenSSH (`ssh -N -L`) subprocess tunneling.
 - **AI Engine:** Multi-provider HTTP & CLI client (`reqwest` + `tokio::process::Command`) supporting:
@@ -19,13 +19,13 @@
 ### Current Directory Structure
 
 ```text
-mysql-rusty/
+sql-rusty/
 ├── Cargo.toml                  # Dependencies & build configuration
 ├── ARCHITECTURE_AND_PLAN.md    # This step-by-step developer & agent roadmap
 ├── README.md                   # Quickstart, build instructions, and keyboard shortcuts
 └── src/
     ├── main.rs                 # Entrypoint, Tokio runtime setup, and unit tests
-    ├── config.rs               # Persistent JSON config (~/.config/mysql-rusty/config.json)
+    ├── config.rs               # Persistent JSON config (~/.config/sql-rusty/config.json)
     ├── db.rs                   # Async MySQL/MariaDB driver, SSH tunnel, schema introspection
     ├── demo.rs                 # Built-in Sandbox / Demo data and query engine
     ├── syntax.rs               # SQL lexer, syntax highlighter, formatter, and ghost-text layouter
@@ -36,7 +36,7 @@ mysql-rusty/
     ├── er_diagram.rs           # Entity-relationship canvas state and renderer
     ├── table_designer.rs       # Visual table designer and migration DDL generator
     └── app/
-        ├── mod.rs              # Module declarations, MysqlRustyApp struct, new(), eframe::App impl
+        ├── mod.rs              # Module declarations, SqlRustyApp struct, new(), eframe::App impl
         ├── state.rs            # AsyncEvent, QueryTab, CsvImportWizard, SidebarTab, BottomTab, OpenConnectionWorkspace
         ├── actions.rs          # Workspace, connection, transaction, and query execution actions
         ├── events.rs           # AsyncEvent loop handler (process_async_events)
@@ -88,7 +88,7 @@ Each phase below is self-contained and ordered by priority. Follow the instructi
    - Add `pub fn extract_statement_at_cursor(sql: &str, cursor_char_idx: usize) -> (String, (usize, usize))` that splits statements by `;` (ignoring `;` inside single/double quotes or comments) and returns the statement containing `cursor_char_idx`.
 2. **Track Cursor Position & Selection (`src/app.rs`):**
    - In `QueryTab`, add `pub cursor_index: usize`, `pub selected_sql: Option<String>`, and `pub last_edit_instant: Option<std::time::Instant>`.
-   - In `MysqlRustyApp::render_central_workspace`, read `editor_resp.state.cursor.char_range()` from `egui::TextEdit::multiline` output.
+   - In `SqlRustyApp::render_central_workspace`, read `editor_resp.state.cursor.char_range()` from `egui::TextEdit::multiline` output.
    - If the user has highlighted a selection, `▶ Run (Ctrl+Enter)` executes only the selected text; otherwise, add a button `▶ Run Current Statement (Ctrl+Shift+Enter)` using `extract_statement_at_cursor`.
 3. **Debounced Automatic Inline AI Completion (`src/app.rs`):**
    - When `self.config.ai.enable_inline_autocomplete` is `true` and `tab.last_edit_instant` is older than `450ms` without a pending request, automatically call `self.trigger_inline_ai_completion()` for the text up to `tab.cursor_index`.
@@ -158,7 +158,7 @@ Each phase below is self-contained and ordered by priority. Follow the instructi
 
 #### Tasks:
 1. **OS Keyring (`src/config.rs`):**
-   - Add optional crate `keyring` or `secret-service` fallback so passwords and API keys are stored under service `"mysql-rusty"` in Ubuntu's native keyring, keeping `config.json` free of secrets.
+   - Add optional crate `keyring` or `secret-service` fallback so passwords and API keys are stored under service `"sql-rusty"` (with transparent fallback to legacy `"mysql-rusty"`) in Ubuntu's native keyring, keeping `config.json` free of secrets.
 2. **CSV / JSON Table Import Wizard (`src/export.rs` & `src/app.rs`):**
    - Add `pub fn parse_csv_to_batch_insert(table: &str, csv_content: &str) -> Result<String>` in `src/export.rs`.
    - Add an `📥 Import CSV` button in the Schema Explorer table actions.
