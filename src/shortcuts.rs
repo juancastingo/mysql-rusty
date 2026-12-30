@@ -15,6 +15,7 @@ pub enum Action {
     FindNext,
     FindPrev,
     Nl2Sql,
+    TriggerAutocomplete,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -35,6 +36,7 @@ impl Action {
             Action::FindNext,
             Action::FindPrev,
             Action::Nl2Sql,
+            Action::TriggerAutocomplete,
             Action::ZoomIn,
             Action::ZoomOut,
             Action::ZoomReset,
@@ -55,6 +57,7 @@ impl Action {
             Action::FindNext => "Find Next Match",
             Action::FindPrev => "Find Previous Match",
             Action::Nl2Sql => "Inline NL2SQL Prompt",
+            Action::TriggerAutocomplete => "Trigger Autocomplete",
             Action::ZoomIn => "Increase Editor Font Size",
             Action::ZoomOut => "Decrease Editor Font Size",
             Action::ZoomReset => "Reset Editor Font Size",
@@ -71,7 +74,8 @@ impl Action {
             | Action::Replace
             | Action::FindNext
             | Action::FindPrev
-            | Action::Nl2Sql => "Editor",
+            | Action::Nl2Sql
+            | Action::TriggerAutocomplete => "Editor",
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => "View",
         }
     }
@@ -89,6 +93,7 @@ impl Action {
             Action::FindNext => Shortcut::new(Modifiers::NONE, Key::F3),
             Action::FindPrev => Shortcut::new(Modifiers::SHIFT, Key::F3),
             Action::Nl2Sql => Shortcut::new(Modifiers::CTRL, Key::I),
+            Action::TriggerAutocomplete => Shortcut::new(Modifiers::CTRL, Key::Space),
             Action::ZoomIn => Shortcut::new(Modifiers::CTRL, Key::Equals),
             Action::ZoomOut => Shortcut::new(Modifiers::CTRL, Key::Minus),
             Action::ZoomReset => Shortcut::new(Modifiers::CTRL, Key::Num0),

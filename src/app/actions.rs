@@ -26,6 +26,7 @@ impl SqlRustyApp {
         }
         self.save_active_workspace_snapshot();
         self.reset_transient_session_state();
+        self.loading_schemas.clear();
         match target_idx {
             None => {
                 self.active_workspace_idx = None;
@@ -88,6 +89,7 @@ impl SqlRustyApp {
             self.active_profile_id = None;
             self.databases.clear();
             self.schemas.clear();
+            self.loading_schemas.clear();
             self.active_database.clear();
             self.in_transaction = false;
             self.uncommitted_mutations = 0;
@@ -122,6 +124,7 @@ impl SqlRustyApp {
             self.active_profile_id = None;
             self.databases.clear();
             self.schemas.clear();
+            self.loading_schemas.clear();
             self.active_database.clear();
             self.in_transaction = false;
             self.uncommitted_mutations = 0;
@@ -172,6 +175,40 @@ impl SqlRustyApp {
                     let _ = tx.send(AsyncEvent::ConnectionFailed {
                         profile_id: profile.id,
                         error: format!("{e:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    pub(crate) fn ensure_schema_loaded(&mut self, db: &str) {
+        if db.is_empty()
+            || self.schemas.contains_key(db)
+            || self.loading_schemas.contains(db)
+        {
+            return;
+        }
+        let Some(session) = self.active_session.clone() else {
+            return;
+        };
+        let Some(ws_id) = self.active_workspace_id() else {
+            return;
+        };
+        let db_owned = db.to_string();
+        self.loading_schemas.insert(db_owned.clone());
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            match session.introspect_database(&db_owned).await {
+                Ok(schema) => {
+                    let _ = tx.send(AsyncEvent::SchemaLoaded {
+                        workspace_id: ws_id,
+                        schema,
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(AsyncEvent::SchemaLoadFailed {
+                        workspace_id: ws_id,
+                        db: db_owned,
                     });
                 }
             }
