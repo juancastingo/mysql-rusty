@@ -1,5 +1,41 @@
 use super::*;
 
+fn consume_exact_key(input: &mut egui::InputState, key: Key) -> bool {
+    let mut consumed = false;
+    input.events.retain(|ev| {
+        if let egui::Event::Key {
+            key: k,
+            modifiers,
+            pressed: true,
+            ..
+        } = ev
+            && *k == key
+            && modifiers.is_none()
+        {
+            consumed = true;
+            return false;
+        }
+        true
+    });
+    consumed
+}
+
+fn apply_completion_item(tab: &mut QueryTab, item: &CompletionItem) -> usize {
+    let new_cursor = replace_at_cursor(
+        &mut tab.sql,
+        tab.cursor_index,
+        item.replace_bytes,
+        &item.insert_text,
+    );
+    tab.local_suggestions.clear();
+    tab.pending_completion_dbs.clear();
+    tab.ghost_completion = None;
+    tab.completion_popup_open = false;
+    tab.selected_suggestion_idx = 0;
+    tab.mark_sql_mutated();
+    new_cursor
+}
+
 impl SqlRustyApp {
     pub(crate) fn render_central_workspace(&mut self, ui: &mut egui::Ui) {
         if self.active_session.is_none() {
@@ -268,7 +304,16 @@ impl SqlRustyApp {
             }
 
             // SQL Editor Section
-            let schema = self.schemas.get(&self.active_database).cloned();
+            let schemas = self.schemas.clone();
+            let databases = self.databases.clone();
+            let active_db = self.active_database.clone();
+            let dialect = self
+                .active_session
+                .as_ref()
+                .map(|s| s.dialect())
+                .unwrap_or(crate::dialect::Dialect::MySql);
+            let mut schemas_to_load: Vec<String> = Vec::new();
+            let mut trigger_ai_fallback = false;
             let enable_ghost = self.config.ai.enable_inline_autocomplete;
             let mut request_fix_with_ai: Option<String> = None;
             let mut editor_run_query = false;
@@ -491,40 +536,186 @@ impl SqlRustyApp {
                 let editor_has_focus = ui.memory(|m| m.has_focus(editor_id));
                 let shortcuts_active = !is_modal_open && !is_rebinding;
 
-                // Accept or dismiss suggestions via keyboard: Esc, Alt+Up/Down, Tab, Alt+1..8
+                // Accept, navigate, or trigger suggestions via keyboard
                 let mut selected_suggestion: Option<CompletionItem> = None;
                 let has_suggestions_or_ghost =
                     tab.ghost_completion.is_some() || !tab.local_suggestions.is_empty();
                 let has_error_fix = tab.ai_error_fix.is_some();
+                let vim_blocks_completion =
+                    vim_mode_enabled && tab.vim_state.mode != crate::vim::Mode::Insert;
+
+                if shortcuts_active
+                    && !tab.find_open
+                    && !tab.nl2sql_open
+                    && !vim_blocks_completion
+                {
+                    let triggered_manual = ui.input_mut(|i| {
+                        if keymap.consume(i, crate::shortcuts::Action::TriggerAutocomplete) {
+                            i.events.retain(|ev| {
+                                !matches!(ev, egui::Event::Text(t) if t == " " || t == "\0")
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if triggered_manual {
+                        let cursor_byte =
+                            crate::syntax::char_idx_to_byte_idx(&tab.sql, tab.cursor_index);
+                        let res = crate::completion::compute_completions(
+                            &crate::completion::CompletionContext {
+                                full_sql: &tab.sql,
+                                cursor_byte,
+                                active_database: &active_db,
+                                schemas: &schemas,
+                                databases: &databases,
+                                dialect,
+                                max_items: 100,
+                                manual_trigger: true,
+                            },
+                        );
+                        tab.current_token_prefix = res.token_prefix;
+                        tab.local_suggestions = res.items;
+                        tab.pending_completion_dbs = res.missing_databases.clone();
+                        schemas_to_load.extend(res.missing_databases);
+                        tab.selected_suggestion_idx = 0;
+                        tab.completion_scroll_to_selected = true;
+                        if !tab.local_suggestions.is_empty()
+                            || !tab.pending_completion_dbs.is_empty()
+                        {
+                            tab.completion_popup_open = true;
+                            tab.ghost_completion = None;
+                            keep_editor_focus = true;
+                        } else if enable_ghost {
+                            trigger_ai_fallback = true;
+                        }
+                    }
+                }
 
                 if shortcuts_active
                     && editor_has_focus
                     && !tab.find_open
                     && !tab.nl2sql_open
+                    && !vim_blocks_completion
                 {
-                    if (has_suggestions_or_ghost || has_error_fix)
-                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                    let popup_active = tab.completion_popup_open
+                        && (!tab.local_suggestions.is_empty()
+                            || !tab.pending_completion_dbs.is_empty());
+
+                    if popup_active {
+                        if ui.input_mut(|i| consume_exact_key(i, Key::Escape)) {
+                            tab.completion_popup_open = false;
+                            tab.local_suggestions.clear();
+                            tab.pending_completion_dbs.clear();
+                            tab.selected_suggestion_idx = 0;
+                            keep_editor_focus = true;
+                        } else if !tab.local_suggestions.is_empty() {
+                            if ui.input_mut(|i| {
+                                consume_exact_key(i, Key::ArrowDown)
+                                    || i.consume_key(Modifiers::ALT, Key::ArrowDown)
+                            }) {
+                                tab.selected_suggestion_idx =
+                                    (tab.selected_suggestion_idx + 1) % tab.local_suggestions.len();
+                                tab.completion_scroll_to_selected = true;
+                                tab.ghost_completion = None;
+                                keep_editor_focus = true;
+                            } else if ui.input_mut(|i| {
+                                consume_exact_key(i, Key::ArrowUp)
+                                    || i.consume_key(Modifiers::ALT, Key::ArrowUp)
+                            }) {
+                                tab.selected_suggestion_idx = tab
+                                    .selected_suggestion_idx
+                                    .checked_sub(1)
+                                    .unwrap_or(tab.local_suggestions.len() - 1);
+                                tab.completion_scroll_to_selected = true;
+                                tab.ghost_completion = None;
+                                keep_editor_focus = true;
+                            } else if ui.input_mut(|i| consume_exact_key(i, Key::PageDown)) {
+                                tab.selected_suggestion_idx = (tab.selected_suggestion_idx + 6)
+                                    .min(tab.local_suggestions.len() - 1);
+                                tab.completion_scroll_to_selected = true;
+                                keep_editor_focus = true;
+                            } else if ui.input_mut(|i| consume_exact_key(i, Key::PageUp)) {
+                                tab.selected_suggestion_idx =
+                                    tab.selected_suggestion_idx.saturating_sub(6);
+                                tab.completion_scroll_to_selected = true;
+                                keep_editor_focus = true;
+                            } else if ui.input_mut(|i| consume_exact_key(i, Key::Enter)) {
+                                let idx = tab
+                                    .selected_suggestion_idx
+                                    .min(tab.local_suggestions.len() - 1);
+                                selected_suggestion = Some(tab.local_suggestions[idx].clone());
+                            } else if ui.input_mut(|i| consume_exact_key(i, Key::Tab)) {
+                                let (prefix_before_cursor, _) =
+                                    split_sql_at_cursor(&tab.sql, tab.cursor_index);
+                                let last_word = if prefix_before_cursor
+                                    .ends_with(char::is_whitespace)
+                                {
+                                    ""
+                                } else {
+                                    prefix_before_cursor
+                                        .split_whitespace()
+                                        .last()
+                                        .unwrap_or("")
+                                };
+                                let is_dot_context = last_word.contains('.');
+                                let last_word_len = last_word.len();
+                                let macro_match = if last_word.is_empty() || is_dot_context {
+                                    None
+                                } else {
+                                    expand_sql_macro_with_cursor(last_word)
+                                };
+                                if let Some((expanded, cursor_offset)) = macro_match {
+                                    let new_cursor = replace_at_cursor(
+                                        &mut tab.sql,
+                                        tab.cursor_index,
+                                        last_word_len,
+                                        expanded,
+                                    );
+                                    let base_chars =
+                                        new_cursor.saturating_sub(expanded.chars().count());
+                                    tab.completion_popup_open = false;
+                                    tab.local_suggestions.clear();
+                                    tab.pending_completion_dbs.clear();
+                                    tab.mark_sql_mutated();
+                                    move_cursor_to_char = Some(base_chars + cursor_offset);
+                                    keep_editor_focus = true;
+                                } else {
+                                    let idx = tab
+                                        .selected_suggestion_idx
+                                        .min(tab.local_suggestions.len() - 1);
+                                    selected_suggestion = Some(tab.local_suggestions[idx].clone());
+                                }
+                            } else {
+                                for (idx, item) in tab.local_suggestions.iter().enumerate().take(8)
+                                {
+                                    let num_key = match idx {
+                                        0 => Key::Num1,
+                                        1 => Key::Num2,
+                                        2 => Key::Num3,
+                                        3 => Key::Num4,
+                                        4 => Key::Num5,
+                                        5 => Key::Num6,
+                                        6 => Key::Num7,
+                                        7 => Key::Num8,
+                                        _ => break,
+                                    };
+                                    if ui.input_mut(|i| i.consume_key(Modifiers::ALT, num_key)) {
+                                        selected_suggestion = Some(item.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (has_suggestions_or_ghost || has_error_fix)
+                        && ui.input_mut(|i| consume_exact_key(i, Key::Escape))
                     {
                         tab.ghost_completion = None;
                         tab.local_suggestions.clear();
+                        tab.pending_completion_dbs.clear();
+                        tab.completion_popup_open = false;
                         tab.selected_suggestion_idx = 0;
                         tab.ai_error_fix = None;
-                        keep_editor_focus = true;
-                    } else if !tab.local_suggestions.is_empty()
-                        && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown))
-                    {
-                        tab.selected_suggestion_idx =
-                            (tab.selected_suggestion_idx + 1) % tab.local_suggestions.len();
-                        tab.ghost_completion = None;
-                        keep_editor_focus = true;
-                    } else if !tab.local_suggestions.is_empty()
-                        && ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp))
-                    {
-                        tab.selected_suggestion_idx = tab
-                            .selected_suggestion_idx
-                            .checked_sub(1)
-                            .unwrap_or(tab.local_suggestions.len() - 1);
-                        tab.ghost_completion = None;
                         keep_editor_focus = true;
                     } else {
                         let (prefix_before_cursor, _) =
@@ -547,11 +738,10 @@ impl SqlRustyApp {
                         let can_accept_ghost = cursor_at_end && tab.ghost_completion.is_some();
                         let has_any_tab_completion = tab.ai_error_fix.is_some()
                             || macro_match.is_some()
-                            || can_accept_ghost
-                            || !tab.local_suggestions.is_empty();
+                            || can_accept_ghost;
 
                         if has_any_tab_completion
-                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+                            && ui.input_mut(|i| consume_exact_key(i, Key::Tab))
                         {
                             if let Some(new_cursor) = super::ai_panel::apply_ai_error_fix(tab) {
                                 tab.mark_sql_mutated();
@@ -561,7 +751,7 @@ impl SqlRustyApp {
                                 let new_cursor = replace_at_cursor(
                                     &mut tab.sql,
                                     tab.cursor_index,
-                                    last_word.chars().count(),
+                                    last_word.len(),
                                     expanded,
                                 );
                                 let base_chars =
@@ -577,61 +767,13 @@ impl SqlRustyApp {
                                 tab.mark_sql_mutated();
                                 move_cursor_to_char = Some(new_cursor);
                                 keep_editor_focus = true;
-                            } else if !tab.local_suggestions.is_empty() {
-                                let idx = tab
-                                    .selected_suggestion_idx
-                                    .min(tab.local_suggestions.len() - 1);
-                                selected_suggestion = Some(tab.local_suggestions[idx].clone());
-                            }
-                        } else {
-                            for (idx, item) in tab.local_suggestions.iter().enumerate().take(8) {
-                                let num_key = match idx {
-                                    0 => Key::Num1,
-                                    1 => Key::Num2,
-                                    2 => Key::Num3,
-                                    3 => Key::Num4,
-                                    4 => Key::Num5,
-                                    5 => Key::Num6,
-                                    6 => Key::Num7,
-                                    7 => Key::Num8,
-                                    _ => break,
-                                };
-                                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, num_key)) {
-                                    selected_suggestion = Some(item.clone());
-                                    break;
-                                }
                             }
                         }
                     }
                 }
 
                 if let Some(item) = selected_suggestion {
-                    let live_prefix_chars = {
-                        let (prefix_before_cursor, _) =
-                            split_sql_at_cursor(&tab.sql, tab.cursor_index);
-                        if prefix_before_cursor.ends_with(char::is_whitespace) {
-                            0
-                        } else {
-                            prefix_before_cursor
-                                .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-                                .next()
-                                .map(|tok| {
-                                    tok.rsplit_once('.')
-                                        .map(|(_, col)| col.chars().count())
-                                        .unwrap_or_else(|| tok.chars().count())
-                                })
-                                .unwrap_or(0)
-                        }
-                    };
-                    let new_cursor = replace_at_cursor(
-                        &mut tab.sql,
-                        tab.cursor_index,
-                        live_prefix_chars,
-                        &item.insert_text,
-                    );
-                    tab.local_suggestions.clear();
-                    tab.selected_suggestion_idx = 0;
-                    tab.mark_sql_mutated();
+                    let new_cursor = apply_completion_item(tab, &item);
                     move_cursor_to_char = Some(new_cursor);
                     keep_editor_focus = true;
                 }
@@ -1090,6 +1232,7 @@ impl SqlRustyApp {
                 }
 
                 let ghost_clone = tab.ghost_completion.clone();
+                let tab_popup_open = tab.completion_popup_open;
                 let ai_error_fix_clone = tab.ai_error_fix.clone();
                 let sql_snapshot = tab.sql.clone();
                 let cursor_idx_snapshot = tab.cursor_index;
@@ -1105,11 +1248,12 @@ impl SqlRustyApp {
                 };
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
                     let snapshot_matches = buf.as_str() == sql_snapshot;
-                    let ghost_for_syntax = if snapshot_matches && ai_error_fix_clone.is_none() {
-                        ghost_clone.as_deref()
-                    } else {
-                        None
-                    };
+                    let ghost_for_syntax =
+                        if snapshot_matches && ai_error_fix_clone.is_none() && !tab_popup_open {
+                            ghost_clone.as_deref()
+                        } else {
+                            None
+                        };
                     let mut job = crate::syntax::highlight_sql_with_palette(
                         buf.as_str(),
                         ghost_for_syntax,
@@ -1398,17 +1542,314 @@ impl SqlRustyApp {
                     tab.mark_sql_mutated();
                     tab.selected_sql = None;
                     tab.last_edit_instant = Some(std::time::Instant::now());
-                    let (sql_prefix, _) = split_sql_at_cursor(&tab.sql, tab.cursor_index);
-                    let (prefix, suggestions) =
-                        compute_local_completions(sql_prefix, schema.as_deref(), 8);
-                    tab.current_token_prefix = prefix;
-                    tab.local_suggestions = suggestions;
+                    let cursor_byte =
+                        crate::syntax::char_idx_to_byte_idx(&tab.sql, tab.cursor_index);
+                    let res = crate::completion::compute_completions(
+                        &crate::completion::CompletionContext {
+                            full_sql: &tab.sql,
+                            cursor_byte,
+                            active_database: &active_db,
+                            schemas: &schemas,
+                            databases: &databases,
+                            dialect,
+                            max_items: 100,
+                            manual_trigger: false,
+                        },
+                    );
+                    tab.current_token_prefix = res.token_prefix;
+                    tab.local_suggestions = res.items;
                     tab.selected_suggestion_idx = 0;
-                    if enable_ghost {
+                    tab.completion_scroll_to_selected = true;
+                    tab.pending_completion_dbs = res.missing_databases.clone();
+                    schemas_to_load.extend(res.missing_databases);
+                    tab.completion_popup_open = res.auto_trigger
+                        && (!tab.local_suggestions.is_empty()
+                            || !tab.pending_completion_dbs.is_empty());
+                    if tab.completion_popup_open {
+                        tab.ghost_completion = None;
+                    } else if enable_ghost {
+                        let (sql_prefix, _) = split_sql_at_cursor(&tab.sql, tab.cursor_index);
+                        let active_schema = schemas.get(&active_db).map(|s| s.as_ref());
                         tab.ghost_completion =
-                            compute_heuristic_ghost_completion(sql_prefix, schema.as_deref());
+                            compute_heuristic_ghost_completion(sql_prefix, active_schema);
                     } else {
                         tab.ghost_completion = None;
+                    }
+                    tab.last_cursor_index = tab.cursor_index;
+                } else {
+                    if tab.completion_popup_open && tab.cursor_index != tab.last_cursor_index {
+                        tab.completion_popup_open = false;
+                    }
+                    tab.last_cursor_index = tab.cursor_index;
+                }
+
+                // Floating Caret-Anchored Workbench/IDE Autocomplete Popup
+                if tab.completion_popup_open
+                    && (!tab.local_suggestions.is_empty()
+                        || !tab.pending_completion_dbs.is_empty())
+                    && !is_modal_open
+                    && !tab.find_open
+                    && !tab.nl2sql_open
+                {
+                    let caret_ccursor = output
+                        .state
+                        .cursor
+                        .char_range()
+                        .map(|r| r.primary)
+                        .unwrap_or_else(|| egui::text::CCursor::new(tab.cursor_index));
+                    let caret_rect = output.galley.pos_from_cursor(caret_ccursor);
+                    let caret_bottom = output.galley_pos + caret_rect.left_bottom().to_vec2();
+                    let caret_top = output.galley_pos + caret_rect.left_top().to_vec2();
+
+                    let screen = ui.ctx().content_rect();
+                    let popup_w = 380.0_f32.min((screen.width() - 24.0).max(240.0));
+                    let row_count = tab.local_suggestions.len().max(1);
+                    let est_h = ((row_count.min(9) as f32 * 24.0) + 34.0).min(260.0);
+
+                    let mut pos_x = caret_bottom.x;
+                    let max_x = (screen.right() - popup_w - 8.0).max(screen.left() + 8.0);
+                    pos_x = pos_x.clamp(screen.left() + 8.0, max_x);
+
+                    let mut pos_y = caret_bottom.y + 4.0;
+                    if pos_y + est_h > screen.bottom() - 12.0
+                        && caret_top.y - est_h - 4.0 >= screen.top() + 8.0
+                    {
+                        pos_y = caret_top.y - est_h - 4.0;
+                    }
+                    let popup_pos = egui::pos2(pos_x, pos_y);
+
+                    let mut clicked_item: Option<CompletionItem> = None;
+                    let suggestions = tab.local_suggestions.clone();
+                    let pending_dbs = tab.pending_completion_dbs.clone();
+                    let active_idx = tab
+                        .selected_suggestion_idx
+                        .min(suggestions.len().saturating_sub(1));
+                    let scroll_to_sel = tab.completion_scroll_to_selected;
+                    tab.completion_scroll_to_selected = false;
+
+                    let area_resp = egui::Area::new(
+                        ui.make_persistent_id(("sql_completion_popup", &tab.id)),
+                    )
+                    .order(egui::Order::Foreground)
+                    .interactable(true)
+                    .fixed_pos(popup_pos)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::new()
+                            .fill(editor_palette.panel_bg)
+                            .stroke(Stroke::new(1.0, editor_palette.border_active))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(4.0)
+                            .shadow(egui::Shadow {
+                                offset: [0, 4],
+                                blur: 12,
+                                spread: 0,
+                                color: Color32::from_black_alpha(90),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(popup_w);
+                                if suggestions.is_empty() && !pending_dbs.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Loading schema for `{}`...",
+                                                pending_dbs.join(", ")
+                                            ))
+                                            .small()
+                                            .color(editor_palette.muted_text),
+                                        );
+                                    });
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("completion_popup_scroll", &tab.id))
+                                        .max_height(220.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            for (idx, item) in suggestions.iter().enumerate() {
+                                                let is_selected = idx == active_idx;
+                                                let (badge_text, badge_fg, badge_bg) = if item.is_pk
+                                                {
+                                                    (
+                                                        "PK",
+                                                        editor_palette.warning,
+                                                        editor_palette.warning_bg,
+                                                    )
+                                                } else if item.is_fk {
+                                                    (
+                                                        "FK",
+                                                        editor_palette.purple,
+                                                        editor_palette.purple_bg,
+                                                    )
+                                                } else {
+                                                    let (fg, bg) = match item.kind {
+                                                        crate::completion::CompletionKind::Table
+                                                        | crate::completion::CompletionKind::Database => {
+                                                            (
+                                                                editor_palette.accent_text,
+                                                                editor_palette.accent_bg,
+                                                            )
+                                                        }
+                                                        crate::completion::CompletionKind::Cte => (
+                                                            editor_palette.purple,
+                                                            editor_palette.purple_bg,
+                                                        ),
+                                                        crate::completion::CompletionKind::Column => (
+                                                            editor_palette.success,
+                                                            editor_palette.success_bg,
+                                                        ),
+                                                        crate::completion::CompletionKind::ForeignKeyJoin => (
+                                                            editor_palette.warning,
+                                                            editor_palette.warning_bg,
+                                                        ),
+                                                        crate::completion::CompletionKind::Function
+                                                        | crate::completion::CompletionKind::Keyword => (
+                                                            editor_palette.muted_text,
+                                                            editor_palette.badge_bg,
+                                                        ),
+                                                    };
+                                                    (item.kind.badge(), fg, bg)
+                                                };
+
+                                                let row_w = (popup_w - 10.0).max(200.0);
+                                                let (row_rect, row_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(row_w, 22.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                if is_selected {
+                                                    ui.painter().rect_filled(
+                                                        row_rect,
+                                                        egui::CornerRadius::same(4),
+                                                        editor_palette.row_selected_bg,
+                                                    );
+                                                } else if row_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        row_rect,
+                                                        egui::CornerRadius::same(4),
+                                                        editor_palette.row_hover_bg,
+                                                    );
+                                                }
+
+                                                let badge_rect = egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        row_rect.left() + 4.0,
+                                                        row_rect.center().y - 7.5,
+                                                    ),
+                                                    egui::vec2(30.0, 15.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    badge_rect,
+                                                    egui::CornerRadius::same(3),
+                                                    badge_bg,
+                                                );
+                                                ui.painter().text(
+                                                    badge_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    badge_text,
+                                                    egui::FontId::monospace(9.5),
+                                                    badge_fg,
+                                                );
+
+                                                let right_hint = if item.source_label.is_empty()
+                                                    || item.type_hint.is_empty()
+                                                {
+                                                    item.type_hint.clone()
+                                                } else {
+                                                    format!(
+                                                        "{} · {}",
+                                                        item.type_hint, item.source_label
+                                                    )
+                                                };
+                                                let label_color = if is_selected {
+                                                    editor_palette.text_primary
+                                                } else {
+                                                    editor_palette.text_secondary
+                                                };
+                                                ui.painter().text(
+                                                    egui::pos2(
+                                                        badge_rect.right() + 6.0,
+                                                        row_rect.center().y,
+                                                    ),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    &item.label,
+                                                    egui::FontId::monospace(12.0),
+                                                    label_color,
+                                                );
+                                                if !right_hint.is_empty() {
+                                                    ui.painter().text(
+                                                        egui::pos2(
+                                                            row_rect.right() - 6.0,
+                                                            row_rect.center().y,
+                                                        ),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        &right_hint,
+                                                        egui::FontId::proportional(10.5),
+                                                        editor_palette.muted_text,
+                                                    );
+                                                }
+
+                                                if is_selected && scroll_to_sel {
+                                                    row_resp
+                                                        .scroll_to_me(Some(egui::Align::Center));
+                                                }
+                                                let row_clicked = row_resp.clicked();
+                                                row_resp.on_hover_text(&item.detail);
+                                                if row_clicked {
+                                                    clicked_item = Some(item.clone());
+                                                }
+                                            }
+                                        });
+                                }
+
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} suggestions",
+                                            suggestions.len()
+                                        ))
+                                        .size(10.0)
+                                        .color(editor_palette.muted_text),
+                                    );
+                                    if !pending_dbs.is_empty() {
+                                        ui.spinner();
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("↑↓ · Enter/Tab · Esc")
+                                                    .size(10.0)
+                                                    .color(editor_palette.muted_text),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                    });
+
+                    if let Some(item) = clicked_item {
+                        let new_cursor = apply_completion_item(tab, &item);
+                        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                            let ccursor = egui::text::CCursor::new(new_cursor);
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+                            state.store(ui.ctx(), editor_id);
+                        }
+                        tab.cursor_index = new_cursor;
+                        tab.last_cursor_index = new_cursor;
+                        editor_resp.request_focus();
+                    } else {
+                        let popup_rect = area_resp.response.rect;
+                        let clicked_outside = ui.ctx().input(|i| {
+                            i.pointer.any_click()
+                                && i.pointer.interact_pos().is_some_and(|p| {
+                                    !popup_rect.contains(p) && !editor_resp.rect.contains(p)
+                                })
+                        });
+                        if clicked_outside {
+                            tab.completion_popup_open = false;
+                        }
                     }
                 }
 
@@ -1527,115 +1968,40 @@ impl SqlRustyApp {
                     });
                 }
 
-                // Inline Autocomplete Bar (Schema tokens + Ghost completion accept button)
-                if !tab.local_suggestions.is_empty() || tab.ghost_completion.is_some() {
+                // Ghost-only inline completion strip (shown when floating popup is closed)
+                if !tab.completion_popup_open
+                    && let Some(ghost) = tab.ghost_completion.clone()
+                {
                     let mut clicked_new_cursor: Option<usize> = None;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("Suggestions:")
+                            RichText::new("Suggestion:")
                                 .small()
                                 .color(editor_palette.accent_text),
                         );
-                        if let Some(ghost) = tab.ghost_completion.clone() {
-                            let preview = ghost.replace('\n', " ↵ ");
-                            if ui
-                                .small_button(
-                                    RichText::new(format!("[Tab] {preview}"))
-                                        .color(editor_palette.accent_text),
-                                )
-                                .on_hover_text("Insert ghost completion at cursor (Tab)")
-                                .clicked()
-                            {
-                                let new_cursor =
-                                    replace_at_cursor(&mut tab.sql, tab.cursor_index, 0, &ghost);
-                                tab.mark_sql_mutated();
-                                clicked_new_cursor = Some(new_cursor);
-                            }
+                        let preview = ghost.replace('\n', " ↵ ");
+                        if ui
+                            .small_button(
+                                RichText::new(format!("[Tab] {preview}"))
+                                    .color(editor_palette.accent_text),
+                            )
+                            .on_hover_text("Insert ghost completion at cursor (Tab)")
+                            .clicked()
+                        {
+                            let new_cursor =
+                                replace_at_cursor(&mut tab.sql, tab.cursor_index, 0, &ghost);
+                            tab.mark_sql_mutated();
+                            clicked_new_cursor = Some(new_cursor);
                         }
-
-                        let suggestions = tab.local_suggestions.clone();
-                        let prefix_len = {
-                            let (prefix_before_cursor, _) =
-                                split_sql_at_cursor(&tab.sql, tab.cursor_index);
-                            if prefix_before_cursor.ends_with(char::is_whitespace) {
-                                0
-                            } else {
-                                prefix_before_cursor
-                                    .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-                                    .next()
-                                    .map(|tok| {
-                                        tok.rsplit_once('.')
-                                            .map(|(_, col)| col.chars().count())
-                                            .unwrap_or_else(|| tok.chars().count())
-                                    })
-                                    .unwrap_or(0)
-                            }
-                        };
-                        let has_ghost = tab.ghost_completion.is_some();
-                        let active_idx = tab
-                            .selected_suggestion_idx
-                            .min(suggestions.len().saturating_sub(1));
-                        for (idx, item) in suggestions.into_iter().enumerate() {
-                            let is_selected = idx == active_idx;
-                            let badge = if is_selected && !has_ghost {
-                                "[Tab]".to_string()
-                            } else if idx < 8 {
-                                format!("[Alt+{}]", idx + 1)
-                            } else {
-                                String::new()
-                            };
-                            let label = if badge.is_empty() {
-                                format!("[{}] {}", item.kind.badge(), item.label)
-                            } else {
-                                format!("{badge} [{}] {}", item.kind.badge(), item.label)
-                            };
-                            let text = if is_selected {
-                                RichText::new(label)
-                                    .strong()
-                                    .color(editor_palette.warning)
-                            } else {
-                                RichText::new(label).color(editor_palette.text_primary)
-                            };
-                            if ui
-                                .small_button(text)
-                                .on_hover_text(format!(
-                                    "{}\nShortcut: {} (Alt+↑/↓ to select, Esc to dismiss)",
-                                    item.detail,
-                                    if is_selected && !has_ghost {
-                                        "Tab"
-                                    } else if idx < 8 {
-                                        "Alt+1..8"
-                                    } else {
-                                        "Click"
-                                    }
-                                ))
-                                .clicked()
-                            {
-                                let new_cursor = replace_at_cursor(
-                                    &mut tab.sql,
-                                    tab.cursor_index,
-                                    prefix_len,
-                                    &item.insert_text,
-                                );
-                                tab.local_suggestions.clear();
-                                tab.selected_suggestion_idx = 0;
-                                tab.ghost_completion = None;
-                                tab.is_dirty = true;
-                                clicked_new_cursor = Some(new_cursor);
-                            }
-                        }
-
                         if ui
                             .small_button(
                                 RichText::new("[Esc] ✕")
                                     .small()
                                     .color(editor_palette.muted_text),
                             )
-                            .on_hover_text("Dismiss suggestions (Esc)")
+                            .on_hover_text("Dismiss suggestion (Esc)")
                             .clicked()
                         {
-                            tab.local_suggestions.clear();
-                            tab.selected_suggestion_idx = 0;
                             tab.ghost_completion = None;
                             editor_resp.request_focus();
                         }
@@ -1712,6 +2078,13 @@ impl SqlRustyApp {
                         tab.ai_error_fix = None;
                     }
                 }
+            }
+
+            for db in schemas_to_load {
+                self.ensure_schema_loaded(&db);
+            }
+            if trigger_ai_fallback {
+                self.trigger_inline_ai_completion();
             }
 
             match trigger_tx_action {

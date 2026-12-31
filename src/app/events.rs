@@ -146,21 +146,72 @@ impl SqlRustyApp {
                     schema,
                 } => {
                     let schema_arc = Arc::new(schema);
+                    let loaded_name = schema_arc.name.clone();
                     if self.active_workspace_id() == Some(workspace_id) {
+                        self.loading_schemas.remove(&loaded_name);
                         self.status_banner = format!(
                             "Loaded schema `{}` ({} tables)",
-                            schema_arc.name,
+                            loaded_name,
                             schema_arc.tables.len()
                         );
                         self.schemas
-                            .insert(schema_arc.name.clone(), Arc::clone(&schema_arc));
+                            .insert(loaded_name.clone(), Arc::clone(&schema_arc));
+
+                        let dialect = self
+                            .active_session
+                            .as_ref()
+                            .map(|s| s.dialect())
+                            .unwrap_or(crate::dialect::Dialect::MySql);
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
+                            && (tab.completion_popup_open
+                                || tab
+                                    .pending_completion_dbs
+                                    .iter()
+                                    .any(|d| d.eq_ignore_ascii_case(&loaded_name)))
+                        {
+                            let cursor_byte =
+                                crate::syntax::char_idx_to_byte_idx(&tab.sql, tab.cursor_index);
+                            let res = crate::completion::compute_completions(
+                                &crate::completion::CompletionContext {
+                                    full_sql: &tab.sql,
+                                    cursor_byte,
+                                    active_database: &self.active_database,
+                                    schemas: &self.schemas,
+                                    databases: &self.databases,
+                                    dialect,
+                                    max_items: 100,
+                                    manual_trigger: tab.completion_popup_open,
+                                },
+                            );
+                            tab.current_token_prefix = res.token_prefix;
+                            tab.local_suggestions = res.items;
+                            tab.pending_completion_dbs = res.missing_databases;
+                            tab.selected_suggestion_idx = 0;
+                            tab.completion_scroll_to_selected = true;
+                            tab.completion_popup_open = !tab.local_suggestions.is_empty()
+                                || !tab.pending_completion_dbs.is_empty();
+                        }
                     }
                     if let Some(ws) = self
                         .open_workspaces
                         .iter_mut()
                         .find(|w| w.id == workspace_id)
                     {
-                        ws.schemas.insert(schema_arc.name.clone(), schema_arc);
+                        ws.schemas.insert(loaded_name, schema_arc);
+                    }
+                }
+                AsyncEvent::SchemaLoadFailed { workspace_id, db } => {
+                    if self.active_workspace_id() == Some(workspace_id) {
+                        self.loading_schemas.remove(&db);
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                            tab.pending_completion_dbs
+                                .retain(|d| !d.eq_ignore_ascii_case(&db));
+                            if tab.local_suggestions.is_empty()
+                                && tab.pending_completion_dbs.is_empty()
+                            {
+                                tab.completion_popup_open = false;
+                            }
+                        }
                     }
                 }
                 AsyncEvent::QueryFinished {

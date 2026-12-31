@@ -22,8 +22,8 @@ pub use results::{
 pub use theme::*;
 
 use crate::ai::{
-    ChatMessage, CompletionItem, compute_heuristic_ghost_completion, compute_local_completions,
-    request_chat_assistant, request_inline_completion,
+    ChatMessage, CompletionItem, compute_heuristic_ghost_completion, request_chat_assistant,
+    request_inline_completion,
 };
 use crate::config::{
     AiProvider, AppConfig, ConnectionProfile, Environment, SavedScratchpad, SavedSnippet, SslMode,
@@ -68,6 +68,7 @@ pub struct SqlRustyApp {
     databases: Vec<String>,
     active_database: String,
     schemas: HashMap<String, Arc<DatabaseSchema>>,
+    loading_schemas: std::collections::HashSet<String>,
     schema_filter: String,
 
     tabs: Vec<QueryTab>,
@@ -380,6 +381,7 @@ impl SqlRustyApp {
             databases: Vec::new(),
             active_database: String::new(),
             schemas: HashMap::new(),
+            loading_schemas: std::collections::HashSet::new(),
             schema_filter: String::new(),
             tabs: restored_tabs,
             active_tab_idx: 0,
@@ -731,48 +733,12 @@ impl eframe::App for SqlRustyApp {
                 .request_repaint_after(std::time::Duration::from_millis(80));
         }
 
-        let ai_triggered = if !is_modal_open && !is_rebinding {
-            ui.ctx().input_mut(|i| {
-                let is_ctrl = i.modifiers.ctrl || i.modifiers.command;
-                let has_space_press = i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key {
-                            key: Key::Space,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                });
-                if is_ctrl && has_space_press {
-                    i.events.retain(|e| {
-                        !matches!(
-                            e,
-                            egui::Event::Key {
-                                key: Key::Space,
-                                pressed: true,
-                                ..
-                            }
-                        )
-                    });
-                    true
-                } else {
-                    false
-                }
-            })
-        } else {
-            false
-        };
-        if ai_triggered {
-            self.trigger_inline_ai_completion();
-        }
-
         // Debounced automatic inline AI completion (new edits supersede in-flight requests via inline_req_id)
         if !is_modal_open
             && let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
             && let Some(instant) = tab.last_edit_instant
         {
-            if !self.config.ai.enable_inline_autocomplete {
+            if !self.config.ai.enable_inline_autocomplete || tab.completion_popup_open {
                 tab.last_edit_instant = None;
             } else {
                 let debounce = std::time::Duration::from_millis(

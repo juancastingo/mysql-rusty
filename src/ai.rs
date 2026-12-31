@@ -8,531 +8,13 @@ use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompletionKind {
-    Table,
-    Column,
-    ForeignKeyJoin,
-    Function,
-    Keyword,
-}
-
-impl CompletionKind {
-    pub fn badge(&self) -> &'static str {
-        match self {
-            Self::Table => "TBL",
-            Self::Column => "COL",
-            Self::ForeignKeyJoin => "JOIN",
-            Self::Function => "FN",
-            Self::Keyword => "KW",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct CompletionItem {
-    pub label: String,
-    pub insert_text: String,
-    pub detail: String,
-    pub kind: CompletionKind,
-}
+pub use crate::completion::CompletionItem;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String, // "user" or "assistant"
     pub content: String,
     pub extracted_sql: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SqlClause {
-    FromOrJoin,
-    On,
-    SelectOrExpr,
-    StartOrUnknown,
-}
-
-#[derive(Debug, Clone)]
-struct TableRef {
-    table: String,
-    alias: Option<String>,
-}
-
-fn current_statement_prefix(sql_prefix: &str) -> &str {
-    let bytes = sql_prefix.as_bytes();
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    let mut last_semi_end = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && (in_sq || in_dq) {
-            i += 2;
-            continue;
-        }
-        match b {
-            b'\'' if !in_dq && !in_bt => in_sq = !in_sq,
-            b'"' if !in_sq && !in_bt => in_dq = !in_dq,
-            b'`' if !in_sq && !in_dq => in_bt = !in_bt,
-            b';' if !in_sq && !in_dq && !in_bt => last_semi_end = i + 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    &sql_prefix[last_semi_end..]
-}
-
-fn strip_ident_quotes(s: &str) -> &str {
-    s.trim_matches(|c| c == '`' || c == '"' || c == ',' || c == ';')
-}
-
-fn is_sql_clause_keyword(upper: &str) -> bool {
-    matches!(
-        upper,
-        "SELECT"
-            | "FROM"
-            | "WHERE"
-            | "JOIN"
-            | "INNER"
-            | "LEFT"
-            | "RIGHT"
-            | "FULL"
-            | "CROSS"
-            | "OUTER"
-            | "ON"
-            | "USING"
-            | "GROUP"
-            | "ORDER"
-            | "BY"
-            | "HAVING"
-            | "LIMIT"
-            | "OFFSET"
-            | "UNION"
-            | "ALL"
-            | "SET"
-            | "VALUES"
-            | "INTO"
-            | "AS"
-            | "AND"
-            | "OR"
-            | "NOT"
-            | "IN"
-            | "IS"
-            | "NULL"
-            | "LIKE"
-            | "BETWEEN"
-            | "EXISTS"
-            | "CASE"
-            | "WHEN"
-            | "THEN"
-            | "ELSE"
-            | "END"
-            | "FOR"
-            | "LOCK"
-    )
-}
-
-fn extract_table_refs_in_scope(stmt: &str) -> Vec<TableRef> {
-    let raw_words: Vec<&str> = stmt
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let mut refs = Vec::new();
-    let mut i = 0;
-    while i < raw_words.len() {
-        let upper = raw_words[i].to_uppercase();
-        let expects_table = matches!(upper.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO");
-        if expects_table && i + 1 < raw_words.len() {
-            let tbl_raw = strip_ident_quotes(raw_words[i + 1]);
-            let tbl_upper = tbl_raw.to_uppercase();
-            if !tbl_raw.is_empty()
-                && !is_sql_clause_keyword(&tbl_upper)
-                && !tbl_raw.starts_with('(')
-            {
-                let mut alias = None;
-                if i + 2 < raw_words.len() {
-                    let next_raw = strip_ident_quotes(raw_words[i + 2]);
-                    let next_upper = next_raw.to_uppercase();
-                    if next_upper == "AS" {
-                        if i + 3 < raw_words.len() {
-                            let al = strip_ident_quotes(raw_words[i + 3]);
-                            if !al.is_empty() && !is_sql_clause_keyword(&al.to_uppercase()) {
-                                alias = Some(al.to_string());
-                            }
-                        }
-                    } else if !next_raw.is_empty() && !is_sql_clause_keyword(&next_upper) {
-                        alias = Some(next_raw.to_string());
-                    }
-                }
-                refs.push(TableRef {
-                    table: tbl_raw.to_string(),
-                    alias,
-                });
-            }
-        }
-        i += 1;
-    }
-    refs
-}
-
-fn detect_sql_clause(stmt_before_token: &str) -> SqlClause {
-    let trimmed = stmt_before_token.trim_end();
-    if trimmed.is_empty() {
-        return SqlClause::StartOrUnknown;
-    }
-    if trimmed.ends_with(',') || trimmed.ends_with('(') || trimmed.ends_with('=') {
-        return SqlClause::SelectOrExpr;
-    }
-    let words: Vec<String> = trimmed
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_uppercase())
-        .collect();
-
-    if let Some(last) = words.last() {
-        if matches!(last.as_str(), "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE") {
-            return SqlClause::FromOrJoin;
-        }
-        if matches!(last.as_str(), "ON" | "USING") {
-            return SqlClause::On;
-        }
-        if matches!(
-            last.as_str(),
-            "SELECT"
-                | "DISTINCT"
-                | "WHERE"
-                | "AND"
-                | "OR"
-                | "HAVING"
-                | "SET"
-                | "BY"
-                | "CASE"
-                | "WHEN"
-                | "THEN"
-                | "ELSE"
-        ) {
-            return SqlClause::SelectOrExpr;
-        }
-    }
-
-    // Walk backwards to find the most recent major clause keyword
-    for w in words.iter().rev() {
-        match w.as_str() {
-            "FROM" | "JOIN" | "INTO" | "UPDATE" => {
-                // If user already typed a table name after FROM/JOIN, next token is likely a keyword or alias
-                return SqlClause::StartOrUnknown;
-            }
-            "ON" => return SqlClause::On,
-            "SELECT" | "WHERE" | "HAVING" | "SET" => return SqlClause::SelectOrExpr,
-            _ => {}
-        }
-    }
-    SqlClause::StartOrUnknown
-}
-
-fn match_score(candidate: &str, query_lower: &str) -> Option<i32> {
-    if query_lower.is_empty() {
-        return Some(10);
-    }
-    let cand_lower = candidate.to_lowercase();
-    if cand_lower == query_lower {
-        return Some(130);
-    }
-    if cand_lower.starts_with(query_lower) {
-        return Some(100);
-    }
-    // Word-boundary match after `_` (e.g. `id` -> `user_id`, `at` -> `created_at`)
-    if cand_lower.contains(&format!("_{query_lower}")) {
-        return Some(65);
-    }
-    if cand_lower.contains(query_lower) {
-        return Some(35);
-    }
-    None
-}
-
-/// Computes instant (<1ms) context-aware schema & keyword completions for the current SQL prefix.
-pub fn compute_local_completions(
-    sql_prefix: &str,
-    schema: Option<&DatabaseSchema>,
-    max_items: usize,
-) -> (String, Vec<CompletionItem>) {
-    let stmt = current_statement_prefix(sql_prefix);
-    let last_token = stmt
-        .rsplit(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == '=')
-        .next()
-        .unwrap_or("");
-
-    let prefix_lower = last_token.to_lowercase();
-    let stmt_before_token = &stmt[..stmt.len().saturating_sub(last_token.len())];
-    let clause = detect_sql_clause(stmt_before_token);
-    let table_refs = extract_table_refs_in_scope(stmt);
-
-    // Avoid spamming suggestions on completely empty buffer
-    if last_token.is_empty() && stmt.trim().is_empty() {
-        return (String::new(), Vec::new());
-    }
-
-    let mut scored: Vec<(i32, CompletionItem)> = Vec::new();
-
-    if let Some(db) = schema {
-        // 1. Check `alias.column` or `table.column` pattern
-        if let Some((tbl_prefix, col_prefix)) = prefix_lower.split_once('.') {
-            // Prefer explicit aliases / table names in scope first
-            let mut matched_tables: Vec<(&crate::db::TableSchema, i32)> = Vec::new();
-            for tr in &table_refs {
-                let alias_match = tr
-                    .alias
-                    .as_deref()
-                    .map(|a| a.eq_ignore_ascii_case(tbl_prefix))
-                    .unwrap_or(false);
-                if (alias_match || tr.table.eq_ignore_ascii_case(tbl_prefix))
-                    && let Some(t) = db
-                        .tables
-                        .iter()
-                        .find(|t| t.name.eq_ignore_ascii_case(&tr.table))
-                {
-                    matched_tables.push((t, 50));
-                }
-            }
-            if matched_tables.is_empty() {
-                for t in &db.tables {
-                    let short_alias = t.name.chars().next().unwrap_or('t').to_string();
-                    if t.name.eq_ignore_ascii_case(tbl_prefix) {
-                        matched_tables.push((t, 30));
-                    } else if short_alias.eq_ignore_ascii_case(tbl_prefix) {
-                        matched_tables.push((t, 10));
-                    }
-                }
-            }
-
-            let raw_tbl_prefix = last_token.split('.').next().unwrap_or(tbl_prefix);
-            for (t, scope_bonus) in matched_tables {
-                for c in &t.columns {
-                    if let Some(m_score) = match_score(&c.name, col_prefix) {
-                        scored.push((
-                            m_score + scope_bonus,
-                            CompletionItem {
-                                label: format!("{raw_tbl_prefix}.{}", c.name),
-                                insert_text: format!("{raw_tbl_prefix}.{}", c.name),
-                                detail: format!("{} ({})", t.name, c.data_type),
-                                kind: CompletionKind::Column,
-                            },
-                        ));
-                    }
-                }
-            }
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
-            let items: Vec<CompletionItem> =
-                scored.into_iter().take(max_items).map(|(_, i)| i).collect();
-            return (last_token.to_string(), items);
-        }
-
-        // If no token is typed yet, only suggest when we're in a clear clause (FROM, JOIN, ON, WHERE, SELECT, etc.)
-        if last_token.is_empty() && clause == SqlClause::StartOrUnknown {
-            return (String::new(), Vec::new());
-        }
-
-        // 2. Suggest Foreign Key JOINs if user is typing `JOIN` or after `JOIN ` / `ON `
-        let upper_before = stmt_before_token.trim_end().to_uppercase();
-        let in_join_ctx = upper_before.ends_with("JOIN")
-            || (!prefix_lower.is_empty() && "join".starts_with(&prefix_lower));
-        if in_join_ctx {
-            for t in &db.tables {
-                let t_in_scope = table_refs
-                    .iter()
-                    .any(|r| r.table.eq_ignore_ascii_case(&t.name));
-                for fk in &t.foreign_keys {
-                    let join_snippet = if upper_before.ends_with("JOIN") {
-                        format!(
-                            "{} ON {}.{} = {}.{}",
-                            fk.referenced_table,
-                            t.name,
-                            fk.column_name,
-                            fk.referenced_table,
-                            fk.referenced_column
-                        )
-                    } else {
-                        format!(
-                            "JOIN {} ON {}.{} = {}.{}",
-                            fk.referenced_table,
-                            t.name,
-                            fk.column_name,
-                            fk.referenced_table,
-                            fk.referenced_column
-                        )
-                    };
-                    let bonus = if t_in_scope { 145 } else { 85 };
-                    scored.push((
-                        bonus,
-                        CompletionItem {
-                            label: join_snippet.clone(),
-                            insert_text: join_snippet,
-                            detail: format!("FK {}", fk.constraint_name),
-                            kind: CompletionKind::ForeignKeyJoin,
-                        },
-                    ));
-                }
-            }
-        }
-
-        // 3. Suggest ON conditions between tables in scope
-        if clause == SqlClause::On && !table_refs.is_empty() {
-            for tr in &table_refs {
-                if let Some(t) = db
-                    .tables
-                    .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(&tr.table))
-                {
-                    let lhs = tr.alias.as_deref().unwrap_or(&t.name);
-                    for fk in &t.foreign_keys {
-                        let rhs_ref = table_refs
-                            .iter()
-                            .find(|r| r.table.eq_ignore_ascii_case(&fk.referenced_table));
-                        let rhs = rhs_ref
-                            .and_then(|r| r.alias.as_deref())
-                            .unwrap_or(&fk.referenced_table);
-                        let cond =
-                            format!("{lhs}.{} = {rhs}.{}", fk.column_name, fk.referenced_column);
-                        if match_score(&cond, &prefix_lower).is_some() || last_token.is_empty() {
-                            scored.push((
-                                150,
-                                CompletionItem {
-                                    label: cond.clone(),
-                                    insert_text: cond,
-                                    detail: format!("FK {}", fk.constraint_name),
-                                    kind: CompletionKind::ForeignKeyJoin,
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Suggest tables (prioritized in FROM / JOIN)
-        let table_clause_bonus = match clause {
-            SqlClause::FromOrJoin => 60,
-            SqlClause::StartOrUnknown => 20,
-            _ => -10,
-        };
-        for t in &db.tables {
-            if let Some(m_score) = match_score(&t.name, &prefix_lower) {
-                scored.push((
-                    m_score + table_clause_bonus,
-                    CompletionItem {
-                        label: t.name.clone(),
-                        insert_text: t.name.clone(),
-                        detail: format!("Table (~{} rows)", t.approx_rows),
-                        kind: CompletionKind::Table,
-                    },
-                ));
-            }
-        }
-
-        // 5. Suggest columns (strongly prioritize tables currently in FROM / JOIN)
-        if clause != SqlClause::FromOrJoin {
-            let col_clause_bonus = match clause {
-                SqlClause::SelectOrExpr | SqlClause::On => 35,
-                _ => 0,
-            };
-            for t in &db.tables {
-                let active_ref = table_refs
-                    .iter()
-                    .find(|r| r.table.eq_ignore_ascii_case(&t.name));
-                let scope_bonus = if active_ref.is_some() { 55 } else { -15 };
-                let use_alias_prefix =
-                    table_refs.len() > 1 && active_ref.and_then(|r| r.alias.as_ref()).is_some();
-                for c in &t.columns {
-                    if let Some(m_score) = match_score(&c.name, &prefix_lower) {
-                        let insert_text = if use_alias_prefix {
-                            format!("{}.{}", active_ref.unwrap().alias.as_ref().unwrap(), c.name)
-                        } else {
-                            c.name.clone()
-                        };
-                        scored.push((
-                            m_score + col_clause_bonus + scope_bonus,
-                            CompletionItem {
-                                label: insert_text.clone(),
-                                insert_text,
-                                detail: format!("{}.{} ({})", t.name, c.name, c.data_type),
-                                kind: CompletionKind::Column,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    if !last_token.is_empty() {
-        let keywords = [
-            ("SELECT", "Query columns"),
-            ("FROM", "Target table"),
-            ("WHERE", "Filter rows"),
-            ("JOIN", "Inner join table"),
-            ("LEFT JOIN", "Left outer join"),
-            ("INNER JOIN", "Inner join table"),
-            ("ON", "Join condition"),
-            ("AND", "Logical AND"),
-            ("OR", "Logical OR"),
-            ("GROUP BY", "Aggregate grouping"),
-            ("ORDER BY", "Sort result set"),
-            ("HAVING", "Filter aggregates"),
-            ("LIMIT", "Restrict row count"),
-            ("INSERT INTO", "Insert rows"),
-            ("UPDATE", "Modify rows"),
-            ("DELETE FROM", "Remove rows"),
-            ("EXPLAIN", "Inspect query execution plan"),
-            ("SHOW CREATE TABLE", "Inspect table DDL"),
-            ("COUNT(*)", "Aggregate row count"),
-            ("SUM()", "Sum numeric expression"),
-            ("AVG()", "Average numeric expression"),
-            ("ROUND()", "Round decimal"),
-            ("COALESCE()", "Fallback on NULL"),
-        ];
-
-        let kw_bonus = match clause {
-            SqlClause::StartOrUnknown => 25,
-            SqlClause::SelectOrExpr => 5,
-            _ => -10,
-        };
-        for (kw, desc) in keywords {
-            if let Some(m_score) = match_score(kw, &prefix_lower)
-                && (kw.len() > last_token.len() || !kw.eq_ignore_ascii_case(last_token))
-            {
-                scored.push((
-                    m_score + kw_bonus,
-                    CompletionItem {
-                        label: kw.to_string(),
-                        insert_text: kw.to_string(),
-                        detail: desc.to_string(),
-                        kind: if kw.contains('(') {
-                            CompletionKind::Function
-                        } else {
-                            CompletionKind::Keyword
-                        },
-                    },
-                ));
-            }
-        }
-    }
-
-    // Deduplicate by label (keeping highest score) and sort
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
-    let mut seen = std::collections::HashSet::new();
-    let mut items = Vec::with_capacity(max_items);
-    for (_, item) in scored {
-        if seen.insert(item.label.to_lowercase()) {
-            items.push(item);
-            if items.len() >= max_items {
-                break;
-            }
-        }
-    }
-    (last_token.to_string(), items)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -681,7 +163,7 @@ pub fn compute_heuristic_ghost_completion(
     sql_prefix: &str,
     schema: Option<&DatabaseSchema>,
 ) -> Option<String> {
-    let stmt = current_statement_prefix(sql_prefix);
+    let stmt = crate::completion::current_statement_prefix(sql_prefix);
     let trimmed = stmt.trim_end();
     if trimmed.is_empty() {
         return None;
@@ -691,7 +173,7 @@ pub fn compute_heuristic_ghost_completion(
     let upper = trimmed.to_uppercase();
 
     if let Some(db) = schema {
-        let table_refs = extract_table_refs_in_scope(stmt);
+        let table_refs = crate::completion::extract_active_table_refs(stmt, stmt.len());
         let active_table = table_refs.last().and_then(|r| {
             db.tables
                 .iter()
@@ -2313,6 +1795,7 @@ pub async fn request_sql_error_fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completion::{CompletionKind, compute_local_completions};
     use crate::demo::build_demo_schema;
     #[test]
     fn test_schema_ddl_and_local_completions() {
@@ -2406,12 +1889,20 @@ mod tests {
         let schema = build_demo_schema("ecommerce_prod");
 
         // 1. Alias resolution from `FROM users AS usr`
-        let (_, alias_items) = compute_local_completions(
-            "SELECT usr.em FROM users AS usr WHERE usr.em",
-            Some(&schema),
-            10,
+        let mut alias_sql = "SELECT usr.em FROM users AS usr WHERE usr.em".to_string();
+        let (_, alias_items) = compute_local_completions(&alias_sql, Some(&schema), 10);
+        let email_item = alias_items
+            .iter()
+            .find(|i| i.label == "email" && i.insert_text == "email" && i.replace_bytes == 2)
+            .expect("expected email completion for usr.em");
+        let cursor_chars = alias_sql.chars().count();
+        replace_at_cursor(
+            &mut alias_sql,
+            cursor_chars,
+            email_item.replace_bytes,
+            &email_item.insert_text,
         );
-        assert!(alias_items.iter().any(|i| i.label == "usr.email"));
+        assert_eq!(alias_sql, "SELECT usr.em FROM users AS usr WHERE usr.email");
 
         // 2. Substring / word-boundary matching (`mail` matches `email`)
         let (_, fuzzy_items) =
@@ -2421,7 +1912,7 @@ mod tests {
         // 3. Clause awareness: after `FROM `, tables are suggested first
         let (_, from_items) = compute_local_completions("SELECT * FROM ", Some(&schema), 5);
         assert!(!from_items.is_empty());
-        assert_eq!(from_items[0].kind, crate::ai::CompletionKind::Table);
+        assert_eq!(from_items[0].kind, CompletionKind::Table);
 
         // 4. Cursor-aware split & replacement in middle of query
         let mut sql = "SELECT * FROM us WHERE id = 1".to_string();
