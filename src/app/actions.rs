@@ -182,10 +182,7 @@ impl SqlRustyApp {
     }
 
     pub(crate) fn ensure_schema_loaded(&mut self, db: &str) {
-        if db.is_empty()
-            || self.schemas.contains_key(db)
-            || self.loading_schemas.contains(db)
-        {
+        if db.is_empty() || self.schemas.contains_key(db) || self.loading_schemas.contains(db) {
             return;
         }
         let Some(session) = self.active_session.clone() else {

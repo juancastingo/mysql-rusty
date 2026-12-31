@@ -287,7 +287,9 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
         if b.is_ascii_digit() {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            {
                 // Stop if we hit a word-like identifier suffix? No, numbers like 100 or 1.5
                 if bytes[i] == b'.' && (i + 1 >= len || !bytes[i + 1].is_ascii_digit()) {
                     break;
@@ -353,10 +355,11 @@ fn tokenize_sql(sql: &str) -> Vec<SqlToken> {
 fn cursor_inside_string_or_comment(tokens: &[SqlToken], cursor_byte: usize) -> bool {
     for tok in tokens {
         match tok.kind {
-            TokenKind::StringLiteral { closed } | TokenKind::Comment { closed } => {
-                if cursor_byte > tok.start && (cursor_byte < tok.end || (!closed && cursor_byte == tok.end)) {
-                    return true;
-                }
+            TokenKind::StringLiteral { closed } | TokenKind::Comment { closed }
+                if cursor_byte > tok.start
+                    && (cursor_byte < tok.end || (!closed && cursor_byte == tok.end)) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -376,7 +379,11 @@ pub(crate) fn current_statement_prefix(sql_prefix: &str) -> &str {
     &sql_prefix[last_semi_end..]
 }
 
-fn isolate_statement_bounds(tokens: &[SqlToken], sql_len: usize, cursor_byte: usize) -> (usize, usize) {
+fn isolate_statement_bounds(
+    tokens: &[SqlToken],
+    sql_len: usize,
+    cursor_byte: usize,
+) -> (usize, usize) {
     let mut stmt_start = 0;
     let mut stmt_end = sql_len;
     for tok in tokens {
@@ -461,7 +468,10 @@ struct CteDef {
 }
 
 /// Computes matching parenthesis spans `(open_idx, close_idx_opt, open_byte, close_byte)` in `tokens`.
-fn compute_paren_spans(tokens: &[SqlToken], stmt_end: usize) -> Vec<(usize, Option<usize>, usize, usize)> {
+fn compute_paren_spans(
+    tokens: &[SqlToken],
+    stmt_end: usize,
+) -> Vec<(usize, Option<usize>, usize, usize)> {
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut spans = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
@@ -503,10 +513,14 @@ fn find_matching_rparen(tokens: &[SqlToken], open_idx: usize) -> Option<usize> {
 /// `(database, table, next_idx)`.
 fn parse_table_ident(tokens: &[SqlToken], idx: usize) -> Option<(Option<String>, String, usize)> {
     let (w1, _, _) = tokens.get(idx)?.as_word()?;
-    if tokens.get(idx + 1).is_some_and(|t| t.kind == TokenKind::Dot)
+    if tokens
+        .get(idx + 1)
+        .is_some_and(|t| t.kind == TokenKind::Dot)
         && let Some((w2, _, _)) = tokens.get(idx + 2).and_then(|t| t.as_word())
     {
-        if tokens.get(idx + 3).is_some_and(|t| t.kind == TokenKind::Dot)
+        if tokens
+            .get(idx + 3)
+            .is_some_and(|t| t.kind == TokenKind::Dot)
             && let Some((w3, _, _)) = tokens.get(idx + 4).and_then(|t| t.as_word())
         {
             return Some((Some(w2.to_string()), w3.to_string(), idx + 5));
@@ -548,7 +562,10 @@ fn find_schema<'a>(
         .map(|(_, v)| v.as_ref())
 }
 
-fn find_table_in_schema<'a>(schema: &'a DatabaseSchema, table_name: &str) -> Option<&'a TableSchema> {
+fn find_table_in_schema<'a>(
+    schema: &'a DatabaseSchema,
+    table_name: &str,
+) -> Option<&'a TableSchema> {
     schema
         .tables
         .iter()
@@ -612,7 +629,10 @@ fn extract_table_refs_for_slice(
             in_from_list = tok.is_unquoted_keyword("FROM");
             i += 1;
             // Skip optional LATERAL / ONLY
-            if tokens.get(i).is_some_and(|t| t.is_unquoted_keyword("LATERAL")) {
+            if tokens
+                .get(i)
+                .is_some_and(|t| t.is_unquoted_keyword("LATERAL"))
+            {
                 i += 1;
             }
         } else if in_from_list && tok.kind == TokenKind::Comma {
@@ -674,7 +694,10 @@ fn extract_table_refs_for_slice(
 
         if let Some((db_opt, tbl_name, after_ident)) = parse_table_ident(tokens, i) {
             let tbl_upper = tbl_name.to_uppercase();
-            let quoted_tbl = tokens.get(i).and_then(|t| t.as_word()).is_some_and(|(_, q, _)| q);
+            let quoted_tbl = tokens
+                .get(i)
+                .and_then(|t| t.as_word())
+                .is_some_and(|(_, q, _)| q);
             if quoted_tbl || !is_sql_clause_keyword(&tbl_upper) {
                 let (alias, next_idx) = parse_optional_alias(tokens, after_ident);
                 let virtual_columns = if db_opt.is_none() {
@@ -749,8 +772,8 @@ fn infer_select_columns(
     let mut item_ranges: Vec<(usize, usize)> = Vec::new();
     let mut item_start = proj_start;
     let mut d = 0usize;
-    for idx in proj_start..end_idx {
-        match tokens[idx].kind {
+    for (idx, tok) in tokens.iter().enumerate().take(end_idx).skip(proj_start) {
+        match tok.kind {
             TokenKind::LParen => d += 1,
             TokenKind::RParen => d = d.saturating_sub(1),
             TokenKind::Comma if d == 0 => {
@@ -774,10 +797,7 @@ fn infer_select_columns(
         }
 
         // `*`
-        if slice.len() == 1
-            && matches!(&slice[0].kind, TokenKind::Operator)
-            && false
-        {
+        if slice.len() == 1 && matches!(&slice[0].kind, TokenKind::Operator) && false {
             // handled below via star check
         }
         let is_bare_star = slice.len() == 1
@@ -948,7 +968,9 @@ fn extract_ctes(
     }
 
     let mut i = 1;
-    let is_recursive = tokens.get(i).is_some_and(|t| t.is_unquoted_keyword("RECURSIVE"));
+    let is_recursive = tokens
+        .get(i)
+        .is_some_and(|t| t.is_unquoted_keyword("RECURSIVE"));
     if is_recursive {
         i += 1;
     }
@@ -1000,7 +1022,8 @@ fn extract_ctes(
             name: cte_name.to_string(),
             columns: cols,
         };
-        let cursor_inside_this_cte = cursor_byte >= body_open_byte && cursor_byte <= body_close_byte;
+        let cursor_inside_this_cte =
+            cursor_byte >= body_open_byte && cursor_byte <= body_close_byte;
         ctes.push(cte_def);
 
         if cursor_inside_this_cte && !is_recursive {
@@ -1076,8 +1099,14 @@ pub(crate) fn extract_active_table_refs(sql: &str, cursor_byte: usize) -> Vec<Re
         .collect();
     let empty_schemas = HashMap::new();
     let ctes = extract_ctes(&stmt_tokens, stmt_end, "", &empty_schemas, cursor_byte);
-    let (refs, _, _) =
-        collect_scoped_table_refs(&stmt_tokens, stmt_end, cursor_byte, "", &empty_schemas, &ctes);
+    let (refs, _, _) = collect_scoped_table_refs(
+        &stmt_tokens,
+        stmt_end,
+        cursor_byte,
+        "",
+        &empty_schemas,
+        &ctes,
+    );
     refs
 }
 
@@ -1203,7 +1232,10 @@ fn detect_clause_from_tokens(tokens_before_cursor: &[SqlToken], prefix_str: &str
         .collect();
 
     if let Some(last) = words.last() {
-        if matches!(last.as_str(), "FROM" | "JOIN" | "STRAIGHT_JOIN" | "INTO" | "UPDATE" | "TABLE") {
+        if matches!(
+            last.as_str(),
+            "FROM" | "JOIN" | "STRAIGHT_JOIN" | "INTO" | "UPDATE" | "TABLE"
+        ) {
             return SqlClause::FromOrJoin;
         }
         if matches!(last.as_str(), "ON" | "USING") {
@@ -1253,10 +1285,8 @@ fn format_ident_for_insert(name: &str, opening_quote: Option<char>, dialect: Dia
         return format!("{q}{escaped}{close}");
     }
 
-    let needs_quoting = name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let needs_quoting =
+        name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if needs_quoting {
         let q = match dialect {
             Dialect::Postgres => '"',
@@ -1353,21 +1383,25 @@ fn record_missing_db(
     }
 }
 
+struct ColumnInsertCtx<'a> {
+    partial_lower: &'a str,
+    partial_quote: Option<char>,
+    replace_bytes: usize,
+    dialect: Dialect,
+}
+
 fn push_table_columns(
     scored: &mut Vec<(i32, usize, CompletionItem)>,
     columns: &[ColumnInfo],
     table_opt: Option<&TableSchema>,
     source_label: &str,
-    partial_lower: &str,
-    partial_quote: Option<char>,
-    replace_bytes: usize,
-    dialect: Dialect,
+    insert: &ColumnInsertCtx<'_>,
     base_bonus: i32,
 ) {
     for (ord, c) in columns.iter().enumerate() {
-        if let Some(m_score) = match_score(&c.name, partial_lower) {
+        if let Some(m_score) = match_score(&c.name, insert.partial_lower) {
             let is_fk = table_opt.is_some_and(|t| table_has_fk_on(t, &c.name));
-            let pk_bonus = if partial_lower.is_empty() && c.is_primary_key {
+            let pk_bonus = if insert.partial_lower.is_empty() && c.is_primary_key {
                 5
             } else {
                 0
@@ -1378,8 +1412,12 @@ fn push_table_columns(
                 ord,
                 CompletionItem {
                     label: c.name.clone(),
-                    insert_text: format_ident_for_insert(&c.name, partial_quote, dialect),
-                    replace_bytes,
+                    insert_text: format_ident_for_insert(
+                        &c.name,
+                        insert.partial_quote,
+                        insert.dialect,
+                    ),
+                    replace_bytes: insert.replace_bytes,
                     detail: format!(
                         "{}.{} ({}, {})",
                         source_label, c.name, c.data_type, null_label
@@ -1452,6 +1490,12 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
             replace_bytes,
         } => {
             let partial_lower = partial_unquoted.to_lowercase();
+            let col_insert = ColumnInsertCtx {
+                partial_lower: &partial_lower,
+                partial_quote,
+                replace_bytes,
+                dialect: ctx.dialect,
+            };
             let mut scored: Vec<(i32, usize, CompletionItem)> = Vec::new();
 
             if qualifiers.len() >= 2 {
@@ -1464,10 +1508,7 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
                             &t.columns,
                             Some(t),
                             &t.name,
-                            &partial_lower,
-                            partial_quote,
-                            replace_bytes,
-                            ctx.dialect,
+                            &col_insert,
                             50,
                         );
                     }
@@ -1486,17 +1527,7 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
                         matched_scope_ref = true;
                         if let Some(vcols) = &tr.virtual_columns {
                             let src = tr.alias.as_deref().unwrap_or(&tr.table);
-                            push_table_columns(
-                                &mut scored,
-                                vcols,
-                                None,
-                                src,
-                                &partial_lower,
-                                partial_quote,
-                                replace_bytes,
-                                ctx.dialect,
-                                60,
-                            );
+                            push_table_columns(&mut scored, vcols, None, src, &col_insert, 60);
                         } else {
                             let target_db = tr.database.as_deref().unwrap_or(ctx.active_database);
                             if let Some(schema) = find_schema(ctx.schemas, target_db) {
@@ -1506,10 +1537,7 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
                                         &t.columns,
                                         Some(t),
                                         &t.name,
-                                        &partial_lower,
-                                        partial_quote,
-                                        replace_bytes,
-                                        ctx.dialect,
+                                        &col_insert,
                                         60,
                                     );
                                 }
@@ -1530,7 +1558,11 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
                     || ctx.databases.iter().any(|d| d.eq_ignore_ascii_case(qual));
                 if is_known_db && (clause == SqlClause::FromOrJoin || !matched_scope_ref) {
                     if let Some(db_schema) = find_schema(ctx.schemas, qual) {
-                        let db_bonus = if clause == SqlClause::FromOrJoin { 80 } else { 40 };
+                        let db_bonus = if clause == SqlClause::FromOrJoin {
+                            80
+                        } else {
+                            40
+                        };
                         for (ord, t) in db_schema.tables.iter().enumerate() {
                             if let Some(m_score) = match_score(&t.name, &partial_lower) {
                                 scored.push((
@@ -1565,17 +1597,7 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
                     && let Some(active_schema) = find_schema(ctx.schemas, ctx.active_database)
                     && let Some(t) = find_table_in_schema(active_schema, qual)
                 {
-                    push_table_columns(
-                        &mut scored,
-                        &t.columns,
-                        Some(t),
-                        &t.name,
-                        &partial_lower,
-                        partial_quote,
-                        replace_bytes,
-                        ctx.dialect,
-                        30,
-                    );
+                    push_table_columns(&mut scored, &t.columns, Some(t), &t.name, &col_insert, 30);
                 }
             }
 
@@ -1636,7 +1658,11 @@ pub fn compute_completions(ctx: &CompletionContext<'_>) -> CompletionResult {
             // 1. CTEs in scope
             for cte in &ctes {
                 if let Some(m_score) = match_score(&cte.name, &partial_lower) {
-                    let bonus = if clause == SqlClause::FromOrJoin { 75 } else { 15 };
+                    let bonus = if clause == SqlClause::FromOrJoin {
+                        75
+                    } else {
+                        15
+                    };
                     scored.push((
                         m_score + bonus,
                         CompletionItem {
@@ -2181,7 +2207,12 @@ mod tests {
             max_items: 50,
             manual_trigger: false,
         });
-        assert!(res_db.items.iter().any(|i| i.label == "miq_valuation_item" && i.kind == CompletionKind::Table));
+        assert!(
+            res_db
+                .items
+                .iter()
+                .any(|i| i.label == "miq_valuation_item" && i.kind == CompletionKind::Table)
+        );
 
         // db.table. -> columns
         let sql_3part = "SELECT `channelworks`.`miq_valuation_item`.";
@@ -2198,7 +2229,8 @@ mod tests {
         assert!(res_3.items.iter().any(|i| i.label == "valuationId"));
 
         // Exact replacement without duplicating `mvi.`
-        let mut sql_edit = "SELECT * FROM `channelworks`.`miq_valuation_item` mvi WHERE mvi.`val".to_string();
+        let mut sql_edit =
+            "SELECT * FROM `channelworks`.`miq_valuation_item` mvi WHERE mvi.`val".to_string();
         let res_edit = compute_completions(&CompletionContext {
             full_sql: &sql_edit,
             cursor_byte: sql_edit.len(),
@@ -2209,11 +2241,20 @@ mod tests {
             max_items: 50,
             manual_trigger: false,
         });
-        let item = res_edit.items.iter().find(|i| i.label == "valuationId").unwrap();
+        let item = res_edit
+            .items
+            .iter()
+            .find(|i| i.label == "valuationId")
+            .unwrap();
         assert_eq!(item.insert_text, "`valuationId`");
         assert_eq!(item.replace_bytes, 4);
         let cursor_chars = sql_edit.chars().count();
-        replace_at_cursor(&mut sql_edit, cursor_chars, item.replace_bytes, &item.insert_text);
+        replace_at_cursor(
+            &mut sql_edit,
+            cursor_chars,
+            item.replace_bytes,
+            &item.insert_text,
+        );
         assert_eq!(
             sql_edit,
             "SELECT * FROM `channelworks`.`miq_valuation_item` mvi WHERE mvi.`valuationId`"
@@ -2240,7 +2281,11 @@ mod tests {
             manual_trigger: false,
         });
         let cte_cols: Vec<&str> = res_cte.items.iter().map(|i| i.label.as_str()).collect();
-        assert!(cte_cols.contains(&"id") && cte_cols.contains(&"user_id") && cte_cols.contains(&"total"));
+        assert!(
+            cte_cols.contains(&"id")
+                && cte_cols.contains(&"user_id")
+                && cte_cols.contains(&"total")
+        );
 
         // Explicit CTE columns + SELECT * CTE
         let cte_exp = "WITH x(a, b) AS (SELECT 1, 2) SELECT x. FROM x";
@@ -2255,7 +2300,11 @@ mod tests {
             manual_trigger: false,
         });
         assert_eq!(
-            res_exp.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            res_exp
+                .items
+                .iter()
+                .map(|i| i.label.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "b"]
         );
 

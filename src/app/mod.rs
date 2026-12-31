@@ -22,8 +22,8 @@ pub use results::{
 pub use theme::*;
 
 use crate::ai::{
-    ChatMessage, CompletionItem, compute_heuristic_ghost_completion,
-    request_chat_assistant, request_inline_completion,
+    ChatMessage, CompletionItem, compute_heuristic_ghost_completion, request_chat_assistant,
+    request_inline_completion,
 };
 use crate::config::{
     AiProvider, AppConfig, ConnectionProfile, Environment, SavedScratchpad, SavedSnippet, SslMode,
